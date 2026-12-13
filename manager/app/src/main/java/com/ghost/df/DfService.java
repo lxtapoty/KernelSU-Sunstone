@@ -386,6 +386,12 @@ public final class DfService extends Service {
                         if (!ExploitRunner.isNativeRunnerPresent(this)) {
                             continue;
                         }
+                        // Sysfs-loaded but JNI-blind (forked before the crown):
+                        // restart at the first pass after insmod instead of
+                        // waiting for ksu_boot.sh's survival marker below.
+                        // No-ops when the module is offline or this process
+                        // is healthy; the once-per-boot marker bounds loops.
+                        restartIfBlind("watchdog pass", false);
                         // A watchdog process that was started before the module
                         // finished loading is denied exec("su") for the rest of its
                         // life, even though the kernel is up and crowning succeeded
@@ -551,7 +557,11 @@ public final class DfService extends Service {
      */
     private void restartIfBlind(String why, boolean relaunchUi) {
         try {
-            if (!DfShell.isKsuOnline()) {
+            // Gate on the raw sysfs probe, NOT isKsuOnline(): the latter also
+            // requires a working root channel, which is exactly what a blind
+            // release process lacks (su exec fails, ksud is 0700 root), so it
+            // would never fire outside debug builds.
+            if (!DfShell.isKsuModuleLoaded()) {
                 return;
             }
             // Small grace for the throne scan to settle after insmod before
@@ -562,7 +572,7 @@ public final class DfService extends Service {
                 Thread.currentThread().interrupt();
                 return;
             }
-            if (!DfShell.isKsuOnline() || me.weishu.kernelsu.Natives.isManagerNow()) {
+            if (!DfShell.isKsuModuleLoaded() || me.weishu.kernelsu.Natives.isManagerNow()) {
                 return;
             }
             if (!markSelfRestart()) {

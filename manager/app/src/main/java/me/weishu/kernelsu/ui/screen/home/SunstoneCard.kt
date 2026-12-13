@@ -163,7 +163,10 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
                 val online = if (ready) {
                     false
                 } else {
-                    runCatching { DfShell.isKsuOnline() }.getOrDefault(false)
+                    // Raw sysfs probe: isKsuOnline() also requires a working
+                    // root channel, which a blind release process by
+                    // definition does not have.
+                    runCatching { DfShell.isKsuModuleLoaded() }.getOrDefault(false)
                 }
                 ready to online
             }
