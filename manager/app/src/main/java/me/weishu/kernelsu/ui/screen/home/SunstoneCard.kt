@@ -51,6 +51,7 @@ private data class SunstoneUiStatus(
     val breakerReason: String = "",
     val handoffActive: Boolean = false,
     val ksuOnline: Boolean = false,
+    val moduleLoaded: Boolean = false,
     val koPresent: Boolean = true,
     val nativeRunnerPresent: Boolean = true,
     val batteryWhitelisted: Boolean = false,
@@ -96,6 +97,7 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
                 val attempt = ExploitRunner.readAttemptCount(context)
                 val handoff = ExploitRunner.isBootHandoffActive(context)
                 val online = DfShell.isKsuOnline()
+                val moduleLoaded = DfShell.isKsuModuleLoaded()
                 val koPresent = ExploitRunner.isKsuKoPresent(context)
                 val runnerPresent = ExploitRunner.isNativeRunnerPresent(context)
                 val batteryOk = KeepAliveHelper.isIgnoringBatteryOptimizations(context)
@@ -116,6 +118,7 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
                     breakerReason = reason,
                     handoffActive = handoff,
                     ksuOnline = online,
+                    moduleLoaded = moduleLoaded,
                     koPresent = koPresent,
                     nativeRunnerPresent = runnerPresent,
                     batteryWhitelisted = batteryOk,
@@ -295,8 +298,9 @@ private fun formatStatusSummary(status: SunstoneUiStatus): String {
     }
     val bootState = when {
         status.ksuOnline -> "KernelSU 在线"
-        status.handoffActive -> "引导交接中"
         status.breakerTripped -> "熔断已触发"
+        status.moduleLoaded -> "模块已加载 · 当前进程待重启刷新"
+        status.handoffActive -> "引导交接中"
         !status.koPresent -> "缺少 kernelsu.ko"
         !status.nativeRunnerPresent -> "未内置引导动态库"
         else -> "待引导"

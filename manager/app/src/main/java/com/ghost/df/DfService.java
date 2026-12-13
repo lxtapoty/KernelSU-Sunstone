@@ -361,6 +361,13 @@ public final class DfService extends Service {
                 onRootReady();
             } else if (ExploitRunner.isBreakerTripped(this)) {
                 refreshNotification(this, "防砖熔断已触发，已暂停自动加载");
+            } else {
+                // The crown may have completed while ensure kept failing in
+                // this blind process (release: no su). Restart right away
+                // instead of waiting ~60s for the first watchdog pass, and
+                // replace the placeholder notification with the real state.
+                restartIfBlind("initial ensure", false);
+                refreshNotification(this, "KernelSU 未就绪 · 等待引导");
             }
 
             while (!stopped.get() && !self.isInterrupted()) {
