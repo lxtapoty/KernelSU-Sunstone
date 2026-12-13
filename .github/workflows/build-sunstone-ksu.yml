@@ -272,7 +272,7 @@ jobs:
           # avc entry points so the rooted caller can exec ksu_boot.sh itself.
           # grep -c (not -q) so the producer is never cut off; with pipefail a
           # SIGPIPE from an early exit would fail the whole pipeline.
-          for sym in avc_has_perm avc_has_perm_noaudit insn_patch_text; do
+          for sym in avc_has_perm avc_has_perm_noaudit aarch64_insn_patch_text; do
             HITS=$(strings df-kernelsu-port/kernel-module/bootstrap_ksu.ko \
                      | grep -cF "$sym" || true)
             echo "bootstrap symbol ${sym}: ${HITS}"
@@ -365,9 +365,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          PATCH_FILE="${GITHUB_WORKSPACE}/df-kernelsu-port/docs/ksu-manager-sunstone-v1.0.patch"
-          git -C KernelSU apply --check "${PATCH_FILE}"
-          git -C KernelSU apply "${PATCH_FILE}"
+          # Apply every Sunstone manager patch in version order (v1.0 adds the
+          # launcher, v1.1 layers follow-up fixes on top of it).
+          shopt -s nullglob
+          PATCHES=("${GITHUB_WORKSPACE}"/df-kernelsu-port/docs/ksu-manager-sunstone-*.patch)
+          if [ ${#PATCHES[@]} -eq 0 ]; then
+            echo "::error::no ksu-manager-sunstone-*.patch found"
+            exit 1
+          fi
+          for PATCH_FILE in "${PATCHES[@]}"; do
+            echo "applying $(basename "${PATCH_FILE}")"
+            git -C KernelSU apply --check "${PATCH_FILE}"
+            git -C KernelSU apply "${PATCH_FILE}"
+          done
+
+          # v1.1: the home screen must poll KernelSU after an activation so the
+          # status card leaves "unsupported" without a manual refresh.
+          SUNSTONE_CARD="KernelSU/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt"
+          for probe in 'viewModel<HomeViewModel>()' 'Natives.isManager' 'homeViewModel.refresh()'; do
+            grep -qF "${probe}" "${SUNSTONE_CARD}" \
+              || { echo "::error::SunstoneCard.kt is missing '${probe}'"; exit 1; }
+          done
 
           # Verify ksu_boot.sh syntax & LF line endings
           ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh

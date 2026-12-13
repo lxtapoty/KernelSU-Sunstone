@@ -1,0 +1,60 @@
+diff --git a/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt b/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt
+--- a/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt
++++ b/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt
+@@ -23,6 +23,7 @@
+ import androidx.compose.ui.text.font.FontWeight
+ import androidx.compose.ui.unit.dp
+ import androidx.lifecycle.compose.LifecycleResumeEffect
++import androidx.lifecycle.viewmodel.compose.viewModel
+ import com.ghost.df.DfLog
+ import com.ghost.df.DfLogExporter
+ import com.ghost.df.DfService
+@@ -34,7 +35,9 @@
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
++import me.weishu.kernelsu.Natives
+ import me.weishu.kernelsu.ui.component.material.TonalCard
++import me.weishu.kernelsu.ui.viewmodel.HomeViewModel
+ import top.yukonga.miuix.kmp.basic.ButtonDefaults as MiuixButtonDefaults
+ import top.yukonga.miuix.kmp.basic.Card as MiuixCard
+ import top.yukonga.miuix.kmp.basic.Text as MiuixText
+@@ -67,6 +70,10 @@
+ @Composable
+ private fun rememberSunstoneCardState(): SunstoneCardState {
+     val context = LocalContext.current
++    // The watchdog/exploit loads the KernelSU module while this screen is already
++    // visible, and the kernel only crowns this APK afterwards. Keep the home state
++    // reachable so the status card can flip to "working" on its own.
++    val homeViewModel = viewModel<HomeViewModel>()
+     val scope = rememberCoroutineScope()
+     var status by remember { mutableStateOf(SunstoneUiStatus()) }
+     var tick by remember { mutableIntStateOf(0) }
+@@ -121,6 +128,27 @@
+         }
+     }
+ 
++    // Once an activation is in flight (button or boot watchdog) the module can come
++    // online at any second. Re-read the KernelSU state until the kernel crowns this
++    // APK, then refresh the home screen so the superuser/module pages appear without
++    // a manual pull-to-refresh or an app restart.
++    LaunchedEffect(status.handoffActive, status.attemptCount, status.ksuOnline) {
++        if (status.ksuOnline) return@LaunchedEffect
++        if (!status.handoffActive && status.attemptCount == 0) return@LaunchedEffect
++        repeat(60) {
++            delay(3_000L)
++            val ready = withContext(Dispatchers.IO) {
++                runCatching { Natives.isManager }.getOrDefault(false)
++            }
++            homeViewModel.refresh()
++            if (ready) {
++                DfLog.i("ui", "KernelSU ready, home refreshed")
++                tick++
++                return@LaunchedEffect
++            }
++        }
++    }
++
+     val onActivateClick: () -> Unit = {
+         scope.launch {
+             val started = withContext(Dispatchers.IO) {
