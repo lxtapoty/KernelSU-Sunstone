@@ -1,0 +1,126 @@
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index 992d367..28577b7 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -337,7 +337,7 @@ public final class DfService extends Service {
+         String summary = DfShell.ksuSummary();
+         DfLog.event(COMP, "root-ready", summary);
+         DfLog.syncBootLog(this, ExploitRunner.bootLogFile(this));
+-        refreshNotification(this, "KernelSU 已就绪 · " + summary);
++        refreshNotification(this, "KernelSU " + summary);
+         try {
+             // HyperOS blocks BOOT_COMPLETED for apps whose auto-start switch is
+             // off, which silently kills the watchdog after a reboot. Re-assert
+diff --git a/manager/app/src/main/java/com/ghost/df/DfShell.java b/manager/app/src/main/java/com/ghost/df/DfShell.java
+index 8522c74..5a2136e 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfShell.java
++++ b/manager/app/src/main/java/com/ghost/df/DfShell.java
+@@ -24,6 +24,8 @@ public final class DfShell {
+     static final String KSUD_PATH = "/data/adb/ksud";
+ 
+     private static final int MAX_OUTPUT_BYTES = 512 * 1024;
++    /** `ksud -V` prints e.g. "ksud 3.3.2 (uapi: 7)". */
++    private static final Pattern KSUD_VERSION = Pattern.compile("ksud\\s+v?(\\d+(?:\\.\\d+)+)");
+     private static final Pattern VALID_VERSION = Pattern.compile(
+             "^(?:(?:KernelSU\\s+)?v?)?[1-9]\\d*(?:\\.\\d+){0,3}(?:[-+][A-Za-z0-9._-]+)?$");
+ 
+@@ -34,37 +36,64 @@ public final class DfShell {
+      * Lightweight KernelSU online probe for the watchdog and UI.
+      */
+     public static boolean isKsuOnline() {
+-        String ver = queryKsudVersionDirect();
+-        if (isValidKsuVersion(ver)) {
++        if (queryKsudVersion() != null) {
+             return true;
+         }
++        return isRootUid();
++    }
++
++    /** True when the root channel answers as uid 0 (su / ksud both usable). */
++    private static boolean isRootUid() {
+         String out = exec("id", 4000);
+         return out != null && out.contains("uid=0");
+     }
+ 
+     /** Human-readable KernelSU status summary for notifications and UI. */
+     public static String ksuSummary() {
+-        String ver = queryKsudVersionDirect();
+-        if (isValidKsuVersion(ver)) {
++        String ver = queryKsudVersion();
++        if (ver != null) {
+             return "在线 (" + ver + ")";
+         }
+-        String out = exec(KSUD_PATH + " debug version 2>/dev/null || id", 4000);
+-        if (out == null) {
+-            return "未就绪";
++        if (isRootUid()) {
++            return "在线 (su uid=0)";
++        }
++        return "未就绪";
++    }
++
++    /**
++     * KernelSU userspace version, or null when the channel is down.
++     *
++     * <p>{@code /data/adb/ksud} is 0700 root, so the manager process cannot
++     * exec it directly; the version is normally read through the root channel.
++     * {@code ksud debug version} only prints the kernel uapi number, so ask
++     * {@code -V} for the real userspace version.
++     */
++    private static String queryKsudVersion() {
++        String ver = queryKsudVersionDirect();
++        if (ver != null) {
++            return ver;
++        }
++        return parseKsudVersion(exec(KSUD_PATH + " -V 2>/dev/null", 4000));
++    }
++
++    private static String parseKsudVersion(String text) {
++        if (text == null || text.isEmpty()) {
++            return null;
++        }
++        java.util.regex.Matcher m = KSUD_VERSION.matcher(text);
++        if (m.find()) {
++            return m.group(1);
+         }
+-        for (String raw : out.split("\n")) {
++        for (String raw : text.split("\n")) {
+             String line = raw.trim();
+             if (line.isEmpty() || line.startsWith(DONE_MARK)) {
+                 continue;
+             }
+-            if (line.contains("uid=0")) {
+-                return "在线 (su uid=0)";
+-            }
+             if (isValidKsuVersion(line)) {
+-                return "在线 (" + line + ")";
++                return line;
+             }
+         }
+-        return "未就绪";
++        return null;
+     }
+ 
+     private static String queryKsudVersionDirect() {
+@@ -74,7 +103,7 @@ public final class DfShell {
+         }
+         Process process = null;
+         try {
+-            process = new ProcessBuilder(KSUD_PATH, "debug", "version")
++            process = new ProcessBuilder(KSUD_PATH, "-V")
+                     .redirectErrorStream(true)
+                     .start();
+             closeQuietly(process.getOutputStream());
+@@ -91,9 +120,11 @@ public final class DfShell {
+             if (process.exitValue() != 0) {
+                 return null;
+             }
++            String text;
+             synchronized (buf) {
+-                return new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
++                text = new String(buf.toByteArray(), StandardCharsets.UTF_8);
+             }
++            return parseKsudVersion(text);
+         } catch (InterruptedException ie) {
+             Thread.currentThread().interrupt();
+             return null;
