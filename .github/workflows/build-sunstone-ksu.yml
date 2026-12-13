@@ -520,6 +520,13 @@ jobs:
           )
           for attempt in 1 2 3; do
             echo "::group::gradle assembleRelease (attempt ${attempt}/3)"
+            if [ "${attempt}" -gt 1 ]; then
+              # A poisoned or half-written dependency cache fails every retry
+              # with the same "plugin not found"; use a throwaway Gradle home.
+              export GRADLE_USER_HOME="${RUNNER_TEMP}/gradle-retry-${attempt}"
+              mkdir -p "${GRADLE_USER_HOME}"
+              echo "::warning::retry ${attempt} uses a fresh Gradle home"
+            fi
             if ./gradlew "${GRADLE_ARGS[@]}"; then
               echo "::endgroup::"
               break
@@ -909,6 +916,11 @@ jobs:
           chmod +x ./gradlew
           for attempt in 1 2 3; do
             echo "::group::gradle assembleDebug (attempt ${attempt}/3)"
+            if [ "${attempt}" -gt 1 ]; then
+              export GRADLE_USER_HOME="${RUNNER_TEMP}/gradle-retry-${attempt}"
+              mkdir -p "${GRADLE_USER_HOME}"
+              echo "::warning::retry ${attempt} uses a fresh Gradle home"
+            fi
             if ./gradlew :app:assembleDebug --no-daemon \
               -PANDROID_MIN_SDK="${ANDROID_MIN_SDK}" \
               -PANDROID_TARGET_SDK="${ANDROID_TARGET_SDK}" \
