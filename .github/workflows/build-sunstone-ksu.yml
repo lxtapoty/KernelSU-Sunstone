@@ -570,8 +570,8 @@ jobs:
             -Dorg.gradle.internal.http.connectionTimeout=120000
             -Dorg.gradle.internal.http.socketTimeout=120000
           )
-          for attempt in 1 2 3; do
-            echo "::group::gradle assembleRelease (attempt ${attempt}/3)"
+          for attempt in 1 2 3 4 5; do
+            echo "::group::gradle assembleRelease (attempt ${attempt}/5)"
             if [ "${attempt}" -gt 1 ]; then
               # A poisoned or half-written dependency cache fails every retry
               # with the same "plugin not found"; use a throwaway Gradle home.
@@ -584,12 +584,18 @@ jobs:
               break
             fi
             echo "::endgroup::"
-            if [ "${attempt}" -eq 3 ]; then
-              echo "::error::gradle assembleRelease failed after 3 attempts"
+            if [ "${attempt}" -eq 5 ]; then
+              echo "::error::gradle assembleRelease failed after 5 attempts"
               exit 1
             fi
-            echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in 30s"
-            sleep 30
+            case "${attempt}" in
+              1) delay=30 ;;
+              2) delay=60 ;;
+              3) delay=120 ;;
+              *) delay=180 ;;
+            esac
+            echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in ${delay}s"
+            sleep "${delay}"
           done
 
       - name: Factory checks (Android 13 SDK gate, ZIP structure, V2 signature & apksigner verify)
@@ -958,8 +964,8 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          for attempt in 1 2 3; do
-            echo "::group::gradle assembleDebug (attempt ${attempt}/3)"
+          for attempt in 1 2 3 4 5; do
+            echo "::group::gradle assembleDebug (attempt ${attempt}/5)"
             if [ "${attempt}" -gt 1 ]; then
               export GRADLE_USER_HOME="${RUNNER_TEMP}/gradle-retry-${attempt}"
               mkdir -p "${GRADLE_USER_HOME}"
@@ -979,12 +985,18 @@ jobs:
               break
             fi
             echo "::endgroup::"
-            if [ "${attempt}" -eq 3 ]; then
-              echo "::error::gradle assembleDebug failed after 3 attempts"
+            if [ "${attempt}" -eq 5 ]; then
+              echo "::error::gradle assembleDebug failed after 5 attempts"
               exit 1
             fi
-            echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in 30s"
-            sleep 30
+            case "${attempt}" in
+              1) delay=30 ;;
+              2) delay=60 ;;
+              3) delay=120 ;;
+              *) delay=180 ;;
+            esac
+            echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in ${delay}s"
+            sleep "${delay}"
           done
 
       - name: Sign & verify debug APK
