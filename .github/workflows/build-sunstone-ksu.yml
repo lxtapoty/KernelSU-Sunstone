@@ -957,9 +957,10 @@ jobs:
 
           mkdir -p dist
           OUT="dist/KernelSU_${KSU_VERSION}_sunstone_${RELEASE_VERSION}-debug.apk"
-          # The kernel's is_manager_apk() reads the *v2* signature block, so the
-          # debug APK must carry one even though minSdk 33 would let apksigner
-          # emit v3 only.
+          # The kernel's is_manager_apk() reads the *v2* signature block. This
+          # apksigner silently drops v2 whenever v3 is enabled (v3 is treated
+          # as its superset), so sign with v2 only - Android 14 installs those
+          # fine and the kernel can still verify the certificate.
           "${APKSIGNER}" sign \
             --ks "${KEYSTORE_PATH}" \
             --ks-key-alias "${KEY_ALIAS_VAL}" \
@@ -967,7 +968,7 @@ jobs:
             --key-pass "pass:${KEY_PASSWORD_VAL}" \
             --v1-signing-enabled false \
             --v2-signing-enabled true \
-            --v3-signing-enabled true \
+            --v3-signing-enabled false \
             --out "${OUT}" "${BUILT}"
           VERIFY="$("${APKSIGNER}" verify --verbose "${OUT}")"
           echo "${VERIFY}"
