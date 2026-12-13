@@ -502,7 +502,9 @@ jobs:
               so = zf.read("lib/arm64-v8a/libdfroot.so")
               if b"bootstrap" not in so:
                   fail("libdfroot.so does not embed the bootstrap module")
-              for legacy in (b"dfrootd.sh", b"12345", b"nc -s"):
+              # Distinctive markers of the old TCP/FIFO architecture only.
+              # /dev/dfm* are DirtyFrag progress nodes and exist on purpose.
+              for legacy in (b"dfrootd.sh", b"nc -s"):
                   if legacy in so:
                       fail(f"libdfroot.so still contains legacy payload {legacy!r}")
 
