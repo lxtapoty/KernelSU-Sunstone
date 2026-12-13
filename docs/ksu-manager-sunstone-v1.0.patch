@@ -87,7 +87,7 @@ index 00000000..1d4c96c6
 @@ -0,0 +1,386 @@
 +#!/system/bin/sh
 +# ksu_boot.sh - Three-stage anti-brick handoff script for KernelSU insmod + stage triggers.
-+# Launched as uid 0 by bootstrap.ko (via UMH_WAIT_EXEC) or manually via --now.
++# Launched as uid 0 by the DirtyFrag trigger right after bootstrap.ko loads,
 +
 +export PATH="/system/bin:/vendor/bin:/sbin:/system/xbin:$PATH"
 +

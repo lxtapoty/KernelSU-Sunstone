@@ -34,3 +34,6 @@ Thumbs.db
 *.md
 !/.github/**/*.md
 
+
+# Kernel modules are always built in CI; never ship a stale .ko
+kernel-module/*.ko
