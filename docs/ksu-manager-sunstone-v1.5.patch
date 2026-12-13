@@ -1,0 +1,167 @@
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index 28577b7..0d62848 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -9,11 +9,13 @@ import android.content.BroadcastReceiver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
++import android.content.SharedPreferences;
+ import android.content.pm.ServiceInfo;
+ import android.os.Build;
+ import android.os.IBinder;
+ import android.os.PowerManager;
+ 
++import java.io.File;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.atomic.AtomicBoolean;
+@@ -274,6 +276,16 @@ public final class DfService extends Service {
+                         if (!ExploitRunner.isNativeRunnerPresent(this)) {
+                             continue;
+                         }
++                        // A watchdog process that was started before the module
++                        // finished loading can be denied exec("su") with EACCES for
++                        // the rest of its life, even though the kernel is up and
++                        // crowning succeeded. Re-forking the app once per boot fixes
++                        // it (verified on device), so do that before giving up.
++                        if (!ExploitRunner.isBootHandoffActive(this) && markSelfRestart()) {
++                            selfRestart("su unavailable after boot handoff"
++                                    + (DfShell.lastError() == null ? "" : ": " + DfShell.lastError()));
++                            return;
++                        }
+                         DfLog.w(COMP, "KernelSU offline, attempting recovery");
+                         if (ensureRootWithRetries(false)) {
+                             onRootReady();
+@@ -333,6 +345,47 @@ public final class DfService extends Service {
+         return false;
+     }
+ 
++    /** True at most once per boot; used to guard the one-shot self restart. */
++    private boolean markSelfRestart() {
++        try {
++            String bootId = DfLog.readText(new File("/proc/sys/kernel/random/boot_id"), 64).trim();
++            if (bootId.isEmpty()) {
++                return false;
++            }
++            SharedPreferences sp = getSharedPreferences("df_self", MODE_PRIVATE);
++            if (bootId.equals(sp.getString("restart_boot_id", ""))) {
++                return false;
++            }
++            sp.edit().putString("restart_boot_id", bootId).apply();
++            return true;
++        } catch (Throwable t) {
++            DfLog.w(COMP, "self-restart bookkeeping failed: " + t);
++            return false;
++        }
++    }
++
++    private void selfRestart(String why) {
++        DfLog.w(COMP, "self-restart to refresh KernelSU handles: " + why);
++        try {
++            KeepAliveHelper.scheduleKeepAliveAlarm(this, 4000L);
++            BootScheduler.scheduleImmediate(this);
++        } catch (Throwable t) {
++            DfLog.w(COMP, "self-restart scheduling failed: " + t);
++        }
++        final int pid = android.os.Process.myPid();
++        Thread t = new Thread(() -> {
++            try {
++                Thread.sleep(1200L);
++            } catch (InterruptedException ignored) {
++                Thread.currentThread().interrupt();
++            }
++            DfLog.i(COMP, "self-restart now (pid " + pid + ")");
++            android.os.Process.killProcess(pid);
++        }, "df-self-restart");
++        t.setDaemon(true);
++        t.start();
++    }
++
+     private void onRootReady() {
+         String summary = DfShell.ksuSummary();
+         DfLog.event(COMP, "root-ready", summary);
+diff --git a/manager/app/src/main/java/com/ghost/df/DfShell.java b/manager/app/src/main/java/com/ghost/df/DfShell.java
+index 5a2136e..77a086e 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfShell.java
++++ b/manager/app/src/main/java/com/ghost/df/DfShell.java
+@@ -24,6 +24,8 @@ public final class DfShell {
+     static final String KSUD_PATH = "/data/adb/ksud";
+ 
+     private static final int MAX_OUTPUT_BYTES = 512 * 1024;
++    /** Last exec failure ("Cannot run program ..."), for watchdog diagnostics. */
++    private static volatile String sLastError;
+     /** `ksud -V` prints e.g. "ksud 3.3.2 (uapi: 7)". */
+     private static final Pattern KSUD_VERSION = Pattern.compile("ksud\\s+v?(\\d+(?:\\.\\d+)+)");
+     private static final Pattern VALID_VERSION = Pattern.compile(
+@@ -146,14 +148,30 @@ public final class DfShell {
+         return VALID_VERSION.matcher(s).matches();
+     }
+ 
++    /** Human readable reason of the last failed {@link #exec} call. */
++    public static String lastError() {
++        return sLastError;
++    }
++
+     public static String exec(String script, int timeoutMs) {
+         if (script == null) {
+             return null;
+         }
++        // "su" lives in /system/bin; a process that was forked before the module
++        // finished loading may not see it through PATH, so retry the absolute path.
++        String out = execWith("su", script, timeoutMs);
++        if (out == null) {
++            out = execWith("/system/bin/su", script, timeoutMs);
++        }
++        return out;
++    }
++
++    private static String execWith(String suBin, String script, int timeoutMs) {
+         int effectiveTimeout = timeoutMs > 0 ? timeoutMs : 15000;
+         Process process = null;
++        sLastError = null;
+         try {
+-            process = new ProcessBuilder("su", "-c", "/system/bin/sh")
++            process = new ProcessBuilder(suBin, "-c", "/system/bin/sh")
+                     .redirectErrorStream(true)
+                     .start();
+ 
+@@ -193,7 +211,8 @@ public final class DfShell {
+             Thread.currentThread().interrupt();
+             return null;
+         } catch (Throwable t) {
+-            Log.w(DfLog.TAG, "DfShell.exec failed: " + t.getMessage());
++            sLastError = String.valueOf(t.getMessage());
++            Log.w(DfLog.TAG, "DfShell.exec failed (" + suBin + "): " + t.getMessage());
+             return null;
+         } finally {
+             reapProcess(process);
+diff --git a/manager/app/src/main/java/com/ghost/df/ExploitRunner.java b/manager/app/src/main/java/com/ghost/df/ExploitRunner.java
+index 58551eb..dcb78ea 100644
+--- a/manager/app/src/main/java/com/ghost/df/ExploitRunner.java
++++ b/manager/app/src/main/java/com/ghost/df/ExploitRunner.java
+@@ -42,6 +42,8 @@ public final class ExploitRunner {
+     static final String BOOT_LOG_NAME = ".ksuboot.log";
+     static final String DISABLE_FLAG_PATH = "/data/local/tmp/.disable_ksu";
+     public static final int MAX_ATTEMPTS = 2;
++    /** A strike younger than this is still being verified by ksu_boot.sh. */
++    static final long STRIKE_GRACE_MS = 150_000L;
+ 
+     private static final int EXIT_MISSING_BINARY = -2;
+     private static final long RUNNER_TIMEOUT_MS = 30_000L;
+@@ -129,6 +131,15 @@ public final class ExploitRunner {
+         }
+         int count = readAttemptCount(context);
+         if (count >= MAX_ATTEMPTS) {
++            // ksu_boot.sh arms the strike *before* insmod and only clears it after
++            // its survival check, so a fresh counter means the handoff is still
++            // running. Tripping here would race it (and did: attempt=2 was read
++            // ~3s before the script wrote 0 back).
++            File f = new File(context.getFilesDir(), ATTEMPT_FILE_NAME);
++            long age = System.currentTimeMillis() - f.lastModified();
++            if (f.exists() && age >= 0 && age < STRIKE_GRACE_MS) {
++                return null;
++            }
+             return ATTEMPT_FILE_NAME + "=" + count + " >= " + MAX_ATTEMPTS;
+         }
+         return null;

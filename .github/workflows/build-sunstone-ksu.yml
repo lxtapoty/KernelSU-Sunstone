@@ -397,6 +397,15 @@ jobs:
           grep -qF 'KeepAliveHelper.setAutoStart' "${SUNSTONE_CARD}" \
             || { echo "::error::SunstoneCard.kt does not call KeepAliveHelper.setAutoStart"; exit 1; }
 
+          # v1.5: the breaker must tolerate a fresh strike (the handoff is still
+          # verifying) and the watchdog must be able to re-fork itself once a boot.
+          for probe in 'STRIKE_GRACE_MS' 'markSelfRestart' 'selfRestart'; do
+            grep -qRF "${probe}" KernelSU/manager/app/src/main/java/com/ghost/df \
+              || { echo "::error::manager sources are missing '${probe}'"; exit 1; }
+          done
+          grep -qF 'ksud -V' KernelSU/manager/app/src/main/java/com/ghost/df/DfShell.java \
+            || { echo "::error::DfShell.java does not probe ksud -V"; exit 1; }
+
           # Verify ksu_boot.sh syntax & LF line endings
           ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
           sh -n KernelSU/manager/app/src/main/assets/ksu_boot.sh
