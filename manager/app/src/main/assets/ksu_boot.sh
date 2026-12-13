@@ -191,6 +191,16 @@ cleanup_bootstrap() {
     rmmod bootstrap 2>/dev/null || rmmod patcher3 2>/dev/null || true
 }
 
+release_mutex() {
+    # Failure paths only. The shellcode drops /dev/df23 itself when its own
+    # insmod fails, but when this script aborts after bootstrap already
+    # loaded, the mutex would otherwise stay set and block every later
+    # retry until reboot. Never call this on the success path: clearing
+    # the mutex after a good load lets the trigger fire again and spawns
+    # duplicate handoffs. CI confines the single removal to this function.
+    rm -f /dev/df23 2>/dev/null || true
+}
+
 extract_ksud() {
     if [ -x "$KSUD" ]; then
         log_msg "reusing existing executable $KSUD"
@@ -277,6 +287,7 @@ SAFE2=$(getprop persist.sys.safemode 2>/dev/null)
 SAFE3=$(getprop ro.sys.safemode 2>/dev/null)
 if [ "$SAFE1" = "1" ] || [ "$SAFE2" = "1" ] || [ "$SAFE3" = "1" ] || [ -f "$DISABLE_FLAG" ]; then
     log_msg "BREAKER-1 tripped (safe_mode=$SAFE1/$SAFE2/$SAFE3 disable_flag=$([ -f "$DISABLE_FLAG" ] && echo 1 || echo 0)), aborting"
+    release_mutex
     cleanup_bootstrap
     exit 0
 fi
@@ -300,11 +311,13 @@ if [ "$NOW_MODE" -eq 0 ]; then
         fi
         if [ -f "$DISABLE_FLAG" ]; then
             log_msg "BREAKER-1 tripped during wait, aborting"
+            release_mutex
             cleanup_bootstrap
             exit 0
         fi
         if [ "$_waited" -ge 600 ]; then
             log_msg "ERROR: FBE wait timed out after 600s; aborting cleanly"
+            release_mutex
             cleanup_bootstrap
             exit 1
         fi
@@ -319,6 +332,7 @@ if [ "$NOW_MODE" -eq 0 ]; then
             touch_lock_heartbeat
             if [ -f "$DISABLE_FLAG" ]; then
                 log_msg "BREAKER-1 tripped during escape window, aborting"
+                release_mutex
                 cleanup_bootstrap
                 exit 0
             fi
@@ -347,18 +361,21 @@ fi
 COUNT=$(read_attempt)
 if [ "$COUNT" -ge 2 ]; then
     log_msg "CRITICAL: BREAKER-3 tripped (.ksu_attempt=$COUNT >= 2), refusing to load kernelsu.ko!"
+    release_mutex
     cleanup_bootstrap
     exit 1
 fi
 
 if [ ! -f "$KSU_KO" ]; then
     log_msg "ERROR: kernelsu.ko not found at $KSU_KO"
+    release_mutex
     cleanup_bootstrap
     exit 1
 fi
 
 if ! extract_ksud; then
     log_msg "ERROR: could not find or extract libksud.so from KernelSU Manager"
+    release_mutex
     cleanup_bootstrap
     exit 1
 fi
@@ -396,6 +413,7 @@ if [ "$INSMOD_RC" -ne 0 ]; then
         log_msg "insmod rc=$INSMOD_RC but KernelSU already responds; treating as loaded"
     else
         log_msg "ERROR: insmod failed rc=$INSMOD_RC; leaving strike counter at $NEXT_COUNT"
+        release_mutex
         cleanup_bootstrap
         exit "$INSMOD_RC"
     fi

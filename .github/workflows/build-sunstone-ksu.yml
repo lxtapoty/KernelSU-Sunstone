@@ -467,10 +467,18 @@ jobs:
             grep -qF "${probe}" KernelSU/manager/app/src/main/assets/ksu_boot.sh \
               || { echo "::error::ksu_boot.sh is missing '${probe}'"; exit 1; }
           done
-          # v2.7: clearing the shellcode mutex after a successful load spawns
-          # duplicate handoffs, so it must not come back.
-          if grep -qF 'rm -f /dev/df23' KernelSU/manager/app/src/main/assets/ksu_boot.sh; then
-            echo "::error::ksu_boot.sh must not clear /dev/df23"
+          # v2.7+: clearing the shellcode mutex after a successful load spawns
+          # duplicate handoffs. The single allowed removal lives in
+          # release_mutex(), which only failure exits call (before rmmod
+          # closes the SELinux window); the already-online and success
+          # paths must never touch it.
+          df23_removals=$(grep -cF 'rm -f /dev/df23' KernelSU/manager/app/src/main/assets/ksu_boot.sh || true)
+          if [ "$df23_removals" -gt 1 ]; then
+            echo "::error::ksu_boot.sh clears /dev/df23 in $df23_removals places; only release_mutex() may"
+            exit 1
+          fi
+          if [ "$df23_removals" -eq 1 ] && ! awk '/^release_mutex\(\) \{/,/^\}/' KernelSU/manager/app/src/main/assets/ksu_boot.sh | grep -qF 'rm -f /dev/df23'; then
+            echo "::error::/dev/df23 removal is not confined to release_mutex()"
             exit 1
           fi
 
