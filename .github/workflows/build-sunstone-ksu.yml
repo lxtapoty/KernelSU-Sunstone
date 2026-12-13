@@ -42,14 +42,14 @@ on:
         default: "5.4.289-qgki-g3dd36cfe40b3"
         type: string
       release_version:
-        description: "Output version label for artifacts"
-        required: true
-        default: "v1.0.4-a13"
+        description: "Release tag / version label (defaults to <ksu_release_tag>-<run number>)"
+        required: false
+        default: ""
         type: string
       publish_release:
         description: "Publish GitHub Release (requires KEYSTORE_* secrets)"
         required: false
-        default: false
+        default: true
         type: boolean
   push:
     tags:
@@ -70,7 +70,9 @@ env:
   KSU_PACKAGE_NAME: "me.weishu.kernelsu"
   KSU_REF: ${{ inputs.ksu_ref || 'bc3c423f' }}
   KSU_RELEASE_TAG: ${{ inputs.ksu_release_tag || 'v3.3.2' }}
-  RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+  # Version scheme: <KernelSU release tag>-<build number>, e.g. v3.3.2-1.
+  # A tag push uses the tag itself; workflow_dispatch computes the next number.
+  RELEASE_VERSION_INPUT: ${{ inputs.release_version || '' }}
   ANDROID_MIN_SDK: ${{ inputs.android_min_sdk || '33' }}
   ANDROID_TARGET_SDK: ${{ inputs.android_target_sdk || '37' }}
   ANDROID_PLATFORM: "platforms;android-37.2"
@@ -89,6 +91,34 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: df-kernelsu-port
+
+      # Version scheme: <KernelSU release tag>-<build number>, e.g. v3.3.2-1.
+      # A tag push keeps the tag name; a manual run walks the existing
+      # v<ksu>-<n> tags and uses n+1, so the first build of a KernelSU release
+      # is always -1.
+      - name: Resolve release version
+        run: |
+          set -euo pipefail
+          ksu="${KSU_RELEASE_TAG#v}"
+          if [ -n "${RELEASE_VERSION_INPUT}" ]; then
+            ver="${RELEASE_VERSION_INPUT}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME}"
+          else
+            max=""
+            max=$(git ls-remote --tags --refs origin "v${ksu}-*" 2>/dev/null \
+                    | sed -nE "s#.*refs/tags/v${ksu}-([0-9]+)\$#\1#p" \
+                    | sort -n | awk 'NR==1{last=$1} {last=$1} END{print last}') || true
+            next=$(( ${max:-0} + 1 ))
+            ver="v${ksu}-${next}"
+          fi
+          case "$ver" in
+            v*) ;;
+            *) ver="v${ver}" ;;
+          esac
+          echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "KSU_VERSION=${ksu}" >> "$GITHUB_ENV"
+          echo "release version: ${ver} (KernelSU ${ksu}, previous max suffix: ${max:-none})"
 
       - name: Install kernel cross-compilation toolchain
         run: |
@@ -406,7 +436,7 @@ jobs:
           mkdir -p dist
           BUILT_APK=$(ls -1t KernelSU/manager/app/build/outputs/apk/release/*-release.apk | awk 'NR==1')
           test -n "${BUILT_APK}"
-          OUT_APK="dist/KernelSU_3.3.2_sunstone_${RELEASE_VERSION}.apk"
+          OUT_APK="dist/KernelSU_${KSU_VERSION}_sunstone_${RELEASE_VERSION}.apk"
           cp -f "${BUILT_APK}" "${OUT_APK}"
           cp -f df-kernelsu-port/kernel-module/bootstrap_ksu.ko "dist/bootstrap_ksu_${RELEASE_VERSION}.ko"
           cp -f df-kernelsu-port/kernel-module/kernelsu_custom.ko "dist/kernelsu_custom_${RELEASE_VERSION}.ko"
@@ -514,10 +544,27 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_VERSION }}
-          name: "Sunstone KernelSU ${{ env.RELEASE_VERSION }}"
+          name: "KernelSU ${{ env.KSU_VERSION }} · Sunstone ${{ env.RELEASE_VERSION }}"
           files: dist/*
-          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            **KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12R Pro (sunstone)**
+
+            | 项目 | 值 |
+            |---|---|
+            | KernelSU 基线 | `${{ env.KSU_RELEASE_TAG }}` |
+            | 内核 | `${{ env.KERNELRELEASE }}` (SM4375, GKI 5.4) |
+            | Android | minSdk `${{ env.ANDROID_MIN_SDK }}` · targetSdk `${{ env.ANDROID_TARGET_SDK }}` |
+            | 签名模式 | `${{ env.SIGNING_MODE }}` |
+            | V2 证书 | `${{ env.KSU_EXPECTED_SIZE }}` / `${{ env.KSU_EXPECTED_HASH }}` |
+
+            产物：
+            - `KernelSU_*.apk` — 打补丁的 Manager（内置 `ksu_boot.sh`、`kernelsu.ko`、`libdfroot.so`）
+            - `bootstrap_ksu_*.ko` — 交接模块（不 patch SELinux）
+            - `kernelsu_custom_*.ko` — 自定义签名模块
+            - `SHA256SUMS.txt` — 校验和
+
