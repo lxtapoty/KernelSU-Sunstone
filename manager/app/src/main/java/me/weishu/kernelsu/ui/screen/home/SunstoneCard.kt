@@ -146,16 +146,50 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
     // and only then is Natives.isManager true. Poll cheaply and refresh the home
     // state on the flip so the status card leaves "unsupported" and the
     // superuser/module pages appear without a manual refresh or an app restart.
+    //
+    // Blind-process trap: the kernel installs the manager driver fd only at
+    // fork time (setresuid hook) and only when already crowned. A process
+    // forked before the late-load insmod (the normal boot-autostart case)
+    // therefore reports isManager=false forever, even after the module is
+    // online. Polling alone can never heal it; after 15s of "online but
+    // blind" we ask the watchdog to restart the process once (it re-forks
+    // post-crown, gets the fd, and relaunches this activity).
     LaunchedEffect(Unit) {
-        repeat(48) {
-            val ready = withContext(Dispatchers.IO) {
-                runCatching { Natives.isManager }.getOrDefault(false)
+        var blindStreak = 0
+        var restartRequested = false
+        while (true) {
+            val probe = withContext(Dispatchers.IO) {
+                val ready = runCatching { Natives.isManager }.getOrDefault(false)
+                val online = if (ready) {
+                    false
+                } else {
+                    runCatching { DfShell.isKsuOnline() }.getOrDefault(false)
+                }
+                ready to online
             }
-            if (ready) {
+            if (probe.first) {
                 DfLog.i("ui", "KernelSU ready, refreshing home")
                 homeViewModel.refresh()
                 tick++
                 return@LaunchedEffect
+            }
+            if (probe.second) {
+                blindStreak++
+                if (blindStreak >= 3 && !restartRequested) {
+                    restartRequested = true
+                    DfLog.w(
+                        "ui",
+                        "KernelSU online but JNI blind (streak $blindStreak); " +
+                            "requesting one-shot process restart",
+                    )
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            DfService.sendAction(context, DfService.ACTION_RESTART_IF_BLIND)
+                        }
+                    }
+                }
+            } else {
+                blindStreak = 0
             }
             delay(5_000L)
         }

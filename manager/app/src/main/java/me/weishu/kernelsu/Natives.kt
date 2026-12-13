@@ -53,6 +53,15 @@ object Natives {
     val isManager: Boolean
         external get
 
+    /**
+     * Java-friendly probe for the Sunstone watchdog's blind-process check.
+     * A process forked before the kernel crowned this APK never receives the
+     * driver fd (installed by the setresuid hook at fork time), so this stays
+     * false for the process's whole life even after the module loads.
+     */
+    @JvmStatic
+    fun isManagerNow(): Boolean = runCatching { isManager }.getOrDefault(false)
+
     val isPrBuild: Boolean
         external get
 

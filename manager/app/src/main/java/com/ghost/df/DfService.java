@@ -1,5 +1,6 @@
 package com.ghost.df;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -14,6 +15,7 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import java.io.File;
 import java.util.concurrent.ExecutorService;
@@ -37,6 +39,9 @@ public final class DfService extends Service {
 
     /** UI / manual action: clear strike counter and trigger immediate activation (--now). */
     public static final String ACTION_RESET_AND_ACTIVATE = "me.weishu.kernelsu.action.RESET_AND_ACTIVATE";
+
+    /** UI action: module is online but this process is JNI-blind; restart once if so. */
+    public static final String ACTION_RESTART_IF_BLIND = "me.weishu.kernelsu.action.RESTART_IF_BLIND";
 
     private static final AtomicReference<Thread> ACTIVE_WATCHDOG = new AtomicReference<>(null);
 
@@ -256,6 +261,10 @@ public final class DfService extends Service {
                 });
                 return alreadyRunning ? START_STICKY : START_NOT_STICKY;
             }
+            if (ACTION_RESTART_IF_BLIND.equals(action) && isRunning()) {
+                submitAction(() -> restartIfBlind("ui poll", true));
+                return START_STICKY;
+            }
             if (!isRunning()) {
                 BootScheduler.scheduleImmediate(this);
                 KeepAliveHelper.scheduleKeepAliveAlarm(this, 60_000L);
@@ -279,6 +288,8 @@ public final class DfService extends Service {
             });
             if (ACTION_RESET_AND_ACTIVATE.equals(action)) {
                 submitManualReset();
+            } else if (ACTION_RESTART_IF_BLIND.equals(action)) {
+                submitAction(() -> restartIfBlind("ui poll", true));
             } else if (action != null) {
                 submitAction(this::recoverOnce);
             }
@@ -475,6 +486,10 @@ public final class DfService extends Service {
     }
 
     private void selfRestart(String why) {
+        selfRestart(why, false);
+    }
+
+    private void selfRestart(String why, boolean relaunchUi) {
         DfLog.w(COMP, "self-restart to refresh KernelSU handles: " + why);
         timeline(this, "self-restart");
         try {
@@ -482,6 +497,33 @@ public final class DfService extends Service {
             BootScheduler.scheduleImmediate(this);
         } catch (Throwable t) {
             DfLog.w(COMP, "self-restart scheduling failed: " + t);
+        }
+        if (relaunchUi) {
+            // The UI asked for this restart: bring MainActivity back in the
+            // fresh process so the user lands on the now-working home page
+            // instead of a dead task.
+            try {
+                Intent ui = new Intent(this, me.weishu.kernelsu.ui.MainActivity.class);
+                ui.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    flags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent pi = PendingIntent.getActivity(this, 0xDF12, ui, flags);
+                AlarmManager am = getSystemService(AlarmManager.class);
+                long at = SystemClock.elapsedRealtime() + 2500L;
+                if (am != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
+                        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi);
+                    } else {
+                        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi);
+                    }
+                }
+            } catch (Throwable t) {
+                DfLog.w(COMP, "self-restart UI relaunch scheduling failed: " + t);
+            }
         }
         final int pid = android.os.Process.myPid();
         Thread t = new Thread(() -> {
@@ -497,6 +539,45 @@ public final class DfService extends Service {
         t.start();
     }
 
+    /**
+     * The kernel install the manager driver fd only in the setresuid hook when
+     * zygote forks a process, and only if this APK is already crowned then. A
+     * process forked before the late-load insmod therefore stays JNI-blind for
+     * its whole life (isManager never turns true), even though the module is
+     * online and the notification/card say so. Detect that state and restart
+     * into a fresh process exactly once per boot; the once-per-boot marker
+     * also caps the damage when crowning genuinely fails (bad signature):
+     * one restart, then the unsupported page is the truthful answer.
+     */
+    private void restartIfBlind(String why, boolean relaunchUi) {
+        try {
+            if (!DfShell.isKsuOnline()) {
+                return;
+            }
+            // Small grace for the throne scan to settle after insmod before
+            // declaring this process blind.
+            try {
+                Thread.sleep(1000L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!DfShell.isKsuOnline() || me.weishu.kernelsu.Natives.isManagerNow()) {
+                return;
+            }
+            if (!markSelfRestart()) {
+                DfLog.i(COMP, "JNI-blind process detected (" + why
+                        + ") but the once-per-boot restart is already spent");
+                return;
+            }
+            DfLog.w(COMP, "process forked before crown has no KernelSU driver fd ("
+                    + why + "); restarting into a fresh process");
+            selfRestart("blind JNI in pre-crown process: " + why, relaunchUi);
+        } catch (Throwable t) {
+            DfLog.w(COMP, "restartIfBlind failed: " + t);
+        }
+    }
+
     private void onRootReady() {
         timeline(this, "root-ready");
         String summary = DfShell.ksuSummary();
@@ -504,6 +585,10 @@ public final class DfService extends Service {
             // Success is success: clear any strike ksu_boot.sh left behind when
             // its survival check was cut short, so the next boot starts clean.
             ExploitRunner.resetBreaker(this);
+            // Boot-autostarted process forked before the crown is JNI-blind
+            // forever; restart it into a fresh process once (no UI relaunch:
+            // the user may not even have the app open yet).
+            restartIfBlind("root-ready", false);
         }
         DfLog.event(COMP, "root-ready", summary);
         DfLog.syncBootLog(this, ExploitRunner.bootLogFile(this));
