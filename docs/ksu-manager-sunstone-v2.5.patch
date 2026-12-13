@@ -1,0 +1,94 @@
+diff --git a/manager/app/src/main/AndroidManifest.xml b/manager/app/src/main/AndroidManifest.xml
+index 1714dc3..f0dc7c4 100644
+--- a/manager/app/src/main/AndroidManifest.xml
++++ b/manager/app/src/main/AndroidManifest.xml
+@@ -140,6 +140,7 @@
+             <intent-filter>
+                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
++                <action android:name="android.intent.action.USER_PRESENT" />
+                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+             </intent-filter>
+diff --git a/manager/app/src/main/assets/ksu_boot.sh b/manager/app/src/main/assets/ksu_boot.sh
+index c187563..6620206 100644
+--- a/manager/app/src/main/assets/ksu_boot.sh
++++ b/manager/app/src/main/assets/ksu_boot.sh
+@@ -412,6 +412,24 @@ log_msg "running: $KSUD services"
+ log_msg "running: $KSUD boot-completed"
+ "$KSUD" boot-completed >> "$LOG" 2>&1 || log_msg "warn: ksud boot-completed rc=$?"
+ 
++# --- Keep-alive hardening (best effort, never fails the boot) ---
++# Doze whitelist + background appops keep HyperOS from freezing the watchdog,
++# and an explicit service start covers the case where the boot receiver was
++# blocked. Both need Binder, so run them under u:r:shell:s0.
++if [ -x /system/bin/cmd ]; then
++    if $RC /system/bin/cmd deviceidle whitelist +"$APP_PKG" >/dev/null 2>&1; then
++        log_msg "doze whitelist: $APP_PKG"
++    else
++        log_msg "warn: doze whitelist failed for $APP_PKG"
++    fi
++    $RC /system/bin/cmd appops set "$APP_PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
++fi
++if $RC /system/bin/am start-foreground-service -n "$APP_PKG/com.ghost.df.DfService" >/dev/null 2>&1; then
++    log_msg "watchdog service start requested"
++else
++    log_msg "warn: watchdog service start failed"
++fi
++
+ # --- Survival Verification (30s) ---
+ # Keep the SELinux window open until the verdict is written: the strike counter
+ # reset has to land on disk, which is impossible once rmmod has closed it.
+diff --git a/manager/app/src/main/java/com/ghost/df/BootReceiver.java b/manager/app/src/main/java/com/ghost/df/BootReceiver.java
+index b229578..41b2159 100644
+--- a/manager/app/src/main/java/com/ghost/df/BootReceiver.java
++++ b/manager/app/src/main/java/com/ghost/df/BootReceiver.java
+@@ -16,6 +16,8 @@ public final class BootReceiver extends BroadcastReceiver {
+         String action = intent == null ? null : intent.getAction();
+         boolean boot = Intent.ACTION_BOOT_COMPLETED.equals(action)
+                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
++                // Unlock is a second chance if HyperOS swallowed BOOT_COMPLETED.
++                || Intent.ACTION_USER_PRESENT.equals(action)
+                 || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+                 || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action);
+         if (!boot) {
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index 601ae12..a1cbc4f 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -503,6 +503,7 @@ public final class DfService extends Service {
+             // off, which silently kills the watchdog after a reboot. Re-assert
+             // it once the root channel is up (throttled inside the helper).
+             KeepAliveHelper.ensureAutoStart(this);
++            KeepAliveHelper.ensureDozeWhitelist(this);
+         } catch (Throwable t) {
+             DfLog.w(COMP, "keepalive auto-start hook failed: " + t);
+         }
+diff --git a/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java b/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java
+index a8d72c8..945f32c 100644
+--- a/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java
++++ b/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java
+@@ -125,6 +125,23 @@ public final class KeepAliveHelper {
+         return ok;
+     }
+ 
++    /**
++     * Adds this app to the Doze whitelist through the root channel. HyperOS
++     * otherwise freezes the watchdog once the screen is off.
++     */
++    public static void ensureDozeWhitelist(Context context) {
++        if (context == null) {
++            return;
++        }
++        String pkg = context.getPackageName();
++        String out = DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd deviceidle whitelist +"
++                + pkg + " 2>&1", 15000);
++        DfLog.i(COMP, "doze whitelist " + pkg + ": "
++                + (out == null ? "exec failed" : out.trim()));
++        DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd appops set " + pkg
++                + " RUN_ANY_IN_BACKGROUND allow 2>&1", 15000);
++    }
++
+     /** Re-asserts the auto-start switch (throttled) after the root channel is up. */
+     public static void ensureAutoStart(Context context) {
+         if (context == null || !isHyperOs(context)) {

@@ -440,6 +440,16 @@ jobs:
               || { echo "::error::ksu_boot.sh is missing '${probe}'"; exit 1; }
           done
 
+          # v2.5: keep-alive hardening + a second boot trigger.
+          for probe in 'deviceidle whitelist' 'start-foreground-service'; do
+            grep -qF "${probe}" KernelSU/manager/app/src/main/assets/ksu_boot.sh \
+              || { echo "::error::ksu_boot.sh is missing '${probe}'"; exit 1; }
+          done
+          grep -qF 'ACTION_USER_PRESENT' KernelSU/manager/app/src/main/java/com/ghost/df/BootReceiver.java \
+            || { echo "::error::BootReceiver.java does not listen for USER_PRESENT"; exit 1; }
+          grep -qF 'ensureDozeWhitelist' KernelSU/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java \
+            || { echo "::error::KeepAliveHelper.java is missing ensureDozeWhitelist"; exit 1; }
+
           # Verify ksu_boot.sh syntax & LF line endings
           ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
           sh -n KernelSU/manager/app/src/main/assets/ksu_boot.sh
