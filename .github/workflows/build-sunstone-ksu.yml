@@ -1,0 +1,523 @@
+name: Build Sunstone KernelSU (Modules + Android 13 Compatible Manager APK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_ref:
+        description: "tiann/KernelSU git ref (commit SHA or tag)"
+        required: true
+        default: "bc3c423f"
+        type: string
+      ksu_release_tag:
+        description: "Official KernelSU release tag used to fetch libksud.so"
+        required: true
+        default: "v3.3.2"
+        type: string
+      android_min_sdk:
+        description: "Android minSdkVersion (33=Android 13)"
+        required: true
+        default: "33"
+        type: choice
+        options:
+          - "33"
+          - "31"
+      android_target_sdk:
+        description: "Android targetSdkVersion (37=Highest/Upstream)"
+        required: true
+        default: "37"
+        type: choice
+        options:
+          - "37"
+          - "35"
+          - "34"
+          - "33"
+      kernel_branch:
+        description: "MiCode/Xiaomi_Kernel_OpenSource branch"
+        required: true
+        default: "sunstone-u-oss"
+        type: string
+      kernel_release:
+        description: "Target kernel vermagic KERNELRELEASE"
+        required: true
+        default: "5.4.289-qgki-g3dd36cfe40b3"
+        type: string
+      release_version:
+        description: "Output version label for artifacts"
+        required: true
+        default: "v1.0.4-a13"
+        type: string
+      publish_release:
+        description: "Publish GitHub Release (requires KEYSTORE_* secrets)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sunstone-ksu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KERNEL_REPO: "https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git"
+  KERNEL_BRANCH: ${{ inputs.kernel_branch || 'sunstone-u-oss' }}
+  KERNEL_COMMIT: "d68289b3e7d7a6b8e07a75360a5a67a88b678b07"
+  KERNELRELEASE: ${{ inputs.kernel_release || '5.4.289-qgki-g3dd36cfe40b3' }}
+  KSU_PACKAGE_NAME: "me.weishu.kernelsu"
+  KSU_REF: ${{ inputs.ksu_ref || 'bc3c423f' }}
+  KSU_RELEASE_TAG: ${{ inputs.ksu_release_tag || 'v3.3.2' }}
+  RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+  ANDROID_MIN_SDK: ${{ inputs.android_min_sdk || '33' }}
+  ANDROID_TARGET_SDK: ${{ inputs.android_target_sdk || '37' }}
+  ANDROID_PLATFORM: "platforms;android-37.2"
+  ANDROID_BUILD_TOOLS: "build-tools;37.0.0"
+  ANDROID_NDK: "ndk;30.0.16248370"
+  ANDROID_CMAKE: "cmake;3.22.1"
+
+jobs:
+  build:
+    name: Build 5.4 LKM & Android 13 Compatible Manager APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout df-kernelsu-port
+        uses: actions/checkout@v4
+        with:
+          path: df-kernelsu-port
+
+      - name: Install kernel cross-compilation toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            cpio xz-utils zip unzip curl python3
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # Cache keys only allow [A-Za-z0-9._-]; the env values contain ';'
+      # (e.g. "platforms;android-37.2"), which makes the key invalid.
+      - name: Compute Android SDK cache slug
+        run: |
+          slug="$(printf '%s' "${ANDROID_PLATFORM}-${ANDROID_BUILD_TOOLS}-${ANDROID_NDK}-${ANDROID_CMAKE}" \
+            | tr -c 'A-Za-z0-9._-' '-')"
+          echo "SDK_CACHE_SLUG=${slug}" >> "$GITHUB_ENV"
+          echo "cache slug: ${slug}"
+
+      - name: Cache Android SDK & NDK toolchain
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/android-sdk
+          key: android-sdk-${{ runner.os }}-${{ env.SDK_CACHE_SLUG }}
+
+      - name: Install Android SDK, Build-Tools, NDK & CMake
+        run: |
+          set -euo pipefail
+          SDK_ROOT="$HOME/android-sdk"
+          BT_VER="${ANDROID_BUILD_TOOLS#build-tools;}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            rm -rf /tmp/cmdline-unpack "$SDK_ROOT/cmdline-tools/latest"
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-unpack
+            mv /tmp/cmdline-unpack/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-unpack
+          fi
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          if [ "${{ steps.cache-sdk.outputs.cache-hit }}" != "true" ] || [ ! -x "$SDK_ROOT/build-tools/${BT_VER}/apksigner" ]; then
+            yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            sdkmanager --sdk_root="$SDK_ROOT" --install \
+              "${ANDROID_PLATFORM}" \
+              "${ANDROID_BUILD_TOOLS}" \
+              "${ANDROID_NDK}" \
+              "${ANDROID_CMAKE}"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/build-tools/${BT_VER}" >> "$GITHUB_PATH"
+
+      - name: Prepare signing keystore & extract V2 certificate macros
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SIGN_DIR="${RUNNER_TEMP}/ksu-signing"
+          mkdir -p "$SIGN_DIR"
+          chmod 700 "$SIGN_DIR"
+          KEYSTORE_PATH="$SIGN_DIR/ksu-custom.jks"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD secret is required when KEYSTORE_BASE64 is set}"
+            K_ALIAS="${KEY_ALIAS:-ksu}"
+            K_PASS="${KEY_PASSWORD:-$KS_PASS}"
+            echo "SIGNING_MODE=release-secret" >> "$GITHUB_ENV"
+          else
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ] || [ "${{ inputs.publish_release }}" = "true" ]; then
+              echo "::error::KEYSTORE_BASE64 secret is required for tagged or published releases."
+              exit 1
+            fi
+            echo "::warning::KEYSTORE_BASE64 secret not set; generating ephemeral CI keystore for dry-run verification."
+            KS_PASS="ci-ephemeral-keystore-pass"
+            K_ALIAS="ksu"
+            K_PASS="$KS_PASS"
+            keytool -genkeypair -keystore "$KEYSTORE_PATH" -storetype JKS \
+              -alias "$K_ALIAS" -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=KernelSU CI, OU=Sunstone, O=CI, L=CI, ST=CI, C=CN"
+            echo "SIGNING_MODE=ci-ephemeral" >> "$GITHUB_ENV"
+          fi
+
+          echo "::add-mask::$KS_PASS"
+          echo "::add-mask::$K_PASS"
+
+          keytool -exportcert -keystore "$KEYSTORE_PATH" -alias "$K_ALIAS" \
+            -storepass "$KS_PASS" -file "$SIGN_DIR/ksu-custom.der"
+
+          python3 - "$SIGN_DIR/ksu-custom.der" >> "$GITHUB_ENV" << 'EOF'
+          import hashlib, sys
+          data = open(sys.argv[1], "rb").read()
+          print(f"KSU_EXPECTED_SIZE=0x{len(data):04x}")
+          print(f"KSU_EXPECTED_HASH={hashlib.sha256(data).hexdigest()}")
+          EOF
+
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_PASSWORD_VAL=$KS_PASS"
+            echo "KEY_ALIAS_VAL=$K_ALIAS"
+            echo "KEY_PASSWORD_VAL=$K_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Clone & prepare sunstone kernel headers
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${KERNEL_BRANCH}" --single-branch \
+            "${KERNEL_REPO}" sunstone-kernel
+          ACTUAL_COMMIT="$(git -C sunstone-kernel rev-parse HEAD)"
+          echo "sunstone-kernel (${KERNEL_BRANCH}) HEAD: ${ACTUAL_COMMIT}"
+          if [ "${KERNEL_BRANCH}" = "sunstone-u-oss" ] && [ "${ACTUAL_COMMIT}" != "${KERNEL_COMMIT}" ]; then
+            echo "::warning::sunstone-kernel HEAD (${ACTUAL_COMMIT}) differs from pinned ${KERNEL_COMMIT}"
+          fi
+
+          cp df-kernelsu-port/kernel-env/sunstone_defconfig sunstone-kernel/.config
+          cp df-kernelsu-port/kernel-env/Module.symvers sunstone-kernel/Module.symvers
+
+          make -C sunstone-kernel \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            KERNELRELEASE="${KERNELRELEASE}" \
+            olddefconfig modules_prepare headers_install -j"$(nproc)"
+
+      - name: Clone tiann/KernelSU at pinned ref
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/tiann/KernelSU.git KernelSU
+          git -C KernelSU checkout "${KSU_REF}"
+          git -C KernelSU log -n 1 --oneline
+
+      - name: Build & verify bootstrap_ksu.ko
+        run: |
+          set -euo pipefail
+          KERNEL_DIR="${GITHUB_WORKSPACE}/sunstone-kernel" \
+          OUT_KO="${GITHUB_WORKSPACE}/df-kernelsu-port/kernel-module/bootstrap_ksu.ko" \
+            bash df-kernelsu-port/scripts/build_bootstrap.sh
+          # The module must look for the handoff script in at least the manager's
+          # data dir. bootstrap.c also probes the standalone app's dir, so the
+          # literal is "$d/ksu_boot.sh" rather than one absolute path.
+          # grep -c (not -q) so the producer is never cut off; with pipefail a
+          # SIGPIPE from an early exit would fail the whole pipeline.
+          HITS=$(strings df-kernelsu-port/kernel-module/bootstrap_ksu.ko \
+                   | grep -cF "/data/user/0/${KSU_PACKAGE_NAME}/files" || true)
+          echo "bootstrap path hits: ${HITS}"
+          test "${HITS}" -ge 1
+          # It must never patch SELinux or create the legacy /dev/dfm* nodes.
+          BAD=$(strings df-kernelsu-port/kernel-module/bootstrap_ksu.ko \
+                  | grep -cE "avc_has_perm|/dev/dfm" || true)
+          echo "forbidden hits: ${BAD}"
+          test "${BAD}" -eq 0
+
+      - name: Build & verify custom-signed kernelsu_custom.ko
+        run: |
+          set -euo pipefail
+          KERNEL_DIR="${GITHUB_WORKSPACE}/sunstone-kernel" \
+          KSU_DIR="${GITHUB_WORKSPACE}/KernelSU" \
+          OUT_KO="${GITHUB_WORKSPACE}/df-kernelsu-port/kernel-module/kernelsu_custom.ko" \
+          KSU_PACKAGE_NAME="${KSU_PACKAGE_NAME}" \
+          KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE}" \
+          KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH}" \
+            bash df-kernelsu-port/scripts/build_kernelsu.sh
+          strings df-kernelsu-port/kernel-module/kernelsu_custom.ko \
+            | grep -F "${KSU_EXPECTED_HASH}"
+
+      - name: Build libdfroot.so and embed bootstrap_ksu.ko
+        run: |
+          set -euo pipefail
+          NDK_ID="${ANDROID_NDK#ndk;}"
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_ID}"
+          CMAKE_ID="${ANDROID_CMAKE#cmake;}"
+          CMAKE_BIN="${ANDROID_HOME}/cmake/${CMAKE_ID}/bin/cmake"
+          test -x "${CMAKE_BIN}" || { echo "::error::cmake not found at ${CMAKE_BIN}"; exit 1; }
+          test -d "${NDK_DIR}" || { echo "::error::NDK not found at ${NDK_DIR}"; exit 1; }
+
+          JNI_DIR="${GITHUB_WORKSPACE}/df-kernelsu-port/exploit/app/src/main/jni"
+          KO_DIR="${JNI_DIR}/ko"
+          mkdir -p "${KO_DIR}"
+
+          # DirtyFrag picks the module by GKI level; sunstone is 5.4, and the
+          # handoff module goes into that slot. The other slots stay empty so
+          # .incbin still links.
+          for name in dfroot-android11-5.4 dfroot-android12-5.10 \
+                      dfroot-android13-5.10 dfroot-android13-5.15 \
+                      dfroot-android14-5.15 dfroot-android14-6.1 \
+                      dfroot-android15-6.6 dfroot-android16-6.12 \
+                      dfroot-android17-6.18; do
+            : > "${KO_DIR}/${name}.ko"
+          done
+          cp -f df-kernelsu-port/kernel-module/bootstrap_ksu.ko \
+            "${KO_DIR}/dfroot-android11-5.4.ko"
+
+          BUILD_DIR="${RUNNER_TEMP}/dfroot-build"
+          rm -rf "${BUILD_DIR}"
+          "${CMAKE_BIN}" -S "${JNI_DIR}" -B "${BUILD_DIR}" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-31 \
+            -DCMAKE_BUILD_TYPE=Release
+          "${CMAKE_BIN}" --build "${BUILD_DIR}" --target dfroot -j"$(nproc)"
+
+          SO="${BUILD_DIR}/libdfroot.so"
+          test -f "${SO}" || { echo "::error::libdfroot.so not produced"; exit 1; }
+          SO_SIZE=$(stat -c %s "${SO}")
+          echo "libdfroot.so: ${SO_SIZE} bytes"
+          test "${SO_SIZE}" -ge 100000
+
+          # The trigger must carry the handoff module and nothing from the old
+          # TCP/FIFO architecture. Counts keep the pipeline alive (no SIGPIPE).
+          BOOT_HITS=$(strings "${SO}" | grep -c "bootstrap" || true)
+          echo "bootstrap markers: ${BOOT_HITS}"
+          test "${BOOT_HITS}" -ge 1
+          LEGACY_HITS=$(strings "${SO}" | grep -cE "dfrootd\.sh|12345|nc -s" || true)
+          echo "legacy markers: ${LEGACY_HITS}"
+          test "${LEGACY_HITS}" -eq 0
+
+          mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
+          cp -f "${SO}" KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
+          chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
+
+      - name: Integrate Sunstone patch, assets & official libksud.so into KernelSU Manager
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PATCH_FILE="${GITHUB_WORKSPACE}/df-kernelsu-port/docs/ksu-manager-sunstone-v1.0.patch"
+          git -C KernelSU apply --check "${PATCH_FILE}"
+          git -C KernelSU apply "${PATCH_FILE}"
+
+          # Verify ksu_boot.sh syntax & LF line endings
+          ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
+          sh -n KernelSU/manager/app/src/main/assets/ksu_boot.sh
+
+          # Verify Hardening has been removed
+          test ! -f KernelSU/manager/app/src/main/java/com/ghost/df/Hardening.java
+
+          # Bundle newly compiled custom-signed kernelsu_custom.ko
+          cp -f df-kernelsu-port/kernel-module/kernelsu_custom.ko \
+            KernelSU/manager/app/src/main/assets/kernelsu.ko
+
+          # Fetch official release libksud.so via GitHub Releases API (with HTML fallback)
+          APK_URL=$(python3 - "${KSU_RELEASE_TAG}" << 'PYEOF'
+          import json, os, re, sys, urllib.request
+          tag = sys.argv[1]
+          api_url = f"https://api.github.com/repos/tiann/KernelSU/releases/tags/{tag}"
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "sunstone-ksu-ci"}
+          tok = os.environ.get("GH_TOKEN", "")
+          if tok:
+              headers["Authorization"] = f"Bearer {tok}"
+          try:
+              req = urllib.request.Request(api_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+              for a in rel.get("assets", []):
+                  name = a.get("name", "")
+                  if name.endswith(".apk") and "KernelSU" in name:
+                      print(a["browser_download_url"])
+                      sys.exit(0)
+          except Exception:
+              pass
+          # HTML fallback
+          html_url = f"https://github.com/tiann/KernelSU/releases/expanded_assets/{tag}"
+          with urllib.request.urlopen(html_url, timeout=30) as resp:
+              html = resp.read().decode("utf-8", errors="ignore")
+          m = re.search(rf'/tiann/KernelSU/releases/download/{re.escape(tag)}/KernelSU_{re.escape(tag)}[^"]+\.apk', html)
+          if m:
+              print("https://github.com" + m.group(0))
+          PYEOF
+          )
+          if [ -z "${APK_URL}" ]; then
+            echo "::error::Failed to locate official APK for ${KSU_RELEASE_TAG}"
+            exit 1
+          fi
+          curl -fsSL -o "${RUNNER_TEMP}/ksu_official.apk" "${APK_URL}"
+          mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
+          unzip -o -j "${RUNNER_TEMP}/ksu_official.apk" "lib/arm64-v8a/libksud.so" \
+            -d KernelSU/manager/app/src/main/jniLibs/arm64-v8a/
+          chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          KSUD_SIZE=$(stat -c %s KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libksud.so)
+          echo "Extracted libksud.so size: ${KSUD_SIZE} bytes"
+          test "${KSUD_SIZE}" -ge 4000000
+          touch KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          rm -f "${RUNNER_TEMP}/ksu_official.apk"
+
+          printf 'sdk.dir=%s\n' "${ANDROID_HOME}" > KernelSU/manager/local.properties
+
+      - name: Assemble signed Release APK (minSdk=${{ env.ANDROID_MIN_SDK }}, targetSdk=${{ env.ANDROID_TARGET_SDK }})
+        working-directory: KernelSU/manager
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --no-daemon \
+            -PANDROID_MIN_SDK="${ANDROID_MIN_SDK}" \
+            -PANDROID_TARGET_SDK="${ANDROID_TARGET_SDK}" \
+            -PKEYSTORE_FILE="${KEYSTORE_PATH}" \
+            -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD_VAL}" \
+            -PKEY_ALIAS="${KEY_ALIAS_VAL}" \
+            -PKEY_PASSWORD="${KEY_PASSWORD_VAL}"
+
+      - name: Factory checks (Android 13 SDK gate, ZIP structure, V2 signature & apksigner verify)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BUILT_APK=$(ls -1t KernelSU/manager/app/build/outputs/apk/release/*-release.apk | awk 'NR==1')
+          test -n "${BUILT_APK}"
+          OUT_APK="dist/KernelSU_3.3.2_sunstone_${RELEASE_VERSION}.apk"
+          cp -f "${BUILT_APK}" "${OUT_APK}"
+          cp -f df-kernelsu-port/kernel-module/bootstrap_ksu.ko "dist/bootstrap_ksu_${RELEASE_VERSION}.ko"
+          cp -f df-kernelsu-port/kernel-module/kernelsu_custom.ko "dist/kernelsu_custom_${RELEASE_VERSION}.ko"
+          OUT_APK_ABS="$(realpath "${OUT_APK}")"
+
+          # 1. Android 13 SDK compatibility check via aapt2
+          BADGING="$(aapt2 dump badging "${OUT_APK_ABS}")"
+          echo "${BADGING}" | grep -E "^(package:|minSdkVersion:|sdkVersion:|targetSdkVersion:|native-code:)"
+          # awk reads the whole stream, so pipefail cannot trip over SIGPIPE
+          # the way `| head -n 1` does when the producer outruns the reader.
+          ACTUAL_MIN_SDK=$(echo "${BADGING}" | sed -nE "s/^(minSdkVersion|sdkVersion):'([0-9]+)'.*/\2/p" | awk 'NR==1')
+          ACTUAL_TARGET_SDK=$(echo "${BADGING}" | sed -n "s/^targetSdkVersion:'\([0-9]*\)'.*/\1/p" | awk 'NR==1')
+          test "${ACTUAL_MIN_SDK}" = "${ANDROID_MIN_SDK}"
+          test "${ACTUAL_TARGET_SDK}" = "${ANDROID_TARGET_SDK}"
+          echo "[PASS] Android 13 minSdk & highest targetSdk verified: minSdk=${ACTUAL_MIN_SDK}, targetSdk=${ACTUAL_TARGET_SDK}"
+
+          # 2. ZIP structure & V2 signature vs assets/kernelsu.ko match
+          python3 - "${OUT_APK_ABS}" "${KSU_EXPECTED_SIZE}" "${KSU_EXPECTED_HASH}" << 'EOF'
+          import hashlib, struct, sys, zipfile
+
+          apk_path, exp_size, exp_hash = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
+
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              infos = {i.filename: i for i in zf.infolist()}
+              for required, min_bytes in (
+                  ("assets/kernelsu.ko", 300_000),
+                  ("assets/ksu_boot.sh", 4_000),
+                  ("lib/arm64-v8a/libksud.so", 4_000_000),
+                  ("lib/arm64-v8a/libdfroot.so", 100_000),
+                  ("lib/arm64-v8a/libkernelsu.so", 5_000),
+                  ("lib/arm64-v8a/libadbroot.so", 5_000),
+              ):
+                  assert required in infos, f"Missing APK entry: {required}"
+                  sz = infos[required].file_size
+                  assert sz >= min_bytes, f"APK entry too small: {required} ({sz} < {min_bytes})"
+                  print(f"[OK] {required} ({sz} bytes)")
+              boot_sh = zf.read("assets/ksu_boot.sh")
+              assert b"\r" not in boot_sh, "CRLF detected in assets/ksu_boot.sh"
+              assert exp_hash.encode("ascii") in zf.read("assets/kernelsu.ko"), \
+                  "Expected hash not embedded in assets/kernelsu.ko"
+
+          data = open(apk_path, "rb").read()
+          eocd_pos = data.rfind(b"PK\x05\x06")
+          assert eocd_pos != -1, "EOCD not found"
+          cd_offset = struct.unpack_from("<I", data, eocd_pos + 16)[0]
+          magic_pos = cd_offset - 16
+          assert data[magic_pos:cd_offset] == b"APK Sig Block 42", "APK Sig Block 42 missing"
+          block_size = struct.unpack_from("<Q", data, magic_pos - 8)[0]
+          pos = cd_offset - block_size
+          end = magic_pos - 8
+          v2_block = None
+          while pos < end:
+              pair_len = struct.unpack_from("<Q", data, pos)[0]
+              pair_id = struct.unpack_from("<I", data, pos + 8)[0]
+              if pair_id == 0x7109871A:
+                  v2_block = data[pos + 12 : pos + 8 + pair_len]
+                  break
+              pos += 8 + pair_len
+          assert v2_block is not None, "APK Signature Scheme v2 block missing"
+
+          def read_lp(buf, off):
+              ln = struct.unpack_from("<I", buf, off)[0]
+              return buf[off + 4 : off + 4 + ln], off + 4 + ln
+
+          signers, _ = read_lp(v2_block, 0)
+          signer0, _ = read_lp(signers, 0)
+          signed_data, _ = read_lp(signer0, 0)
+          _, off = read_lp(signed_data, 0)
+          certs, _ = read_lp(signed_data, off)
+          cert0, _ = read_lp(certs, 0)
+
+          actual_size = f"0x{len(cert0):04x}"
+          actual_hash = hashlib.sha256(cert0).hexdigest()
+          assert actual_size == exp_size, f"V2 cert size mismatch: {actual_size} != {exp_size}"
+          assert actual_hash == exp_hash, f"V2 cert hash mismatch: {actual_hash} != {exp_hash}"
+          print(f"[PASS] V2 cert ({actual_size} / {actual_hash}) 100% matches assets/kernelsu.ko")
+          EOF
+
+          # 3. apksigner verify with absolute path
+          apksigner verify --verbose "${OUT_APK_ABS}"
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          # Publish build summary
+          {
+            echo "## Sunstone KernelSU Build Summary (${RELEASE_VERSION})"
+            echo "- **Android SDK**: \`minSdk=${ACTUAL_MIN_SDK}\` · \`targetSdk=${ACTUAL_TARGET_SDK}\` · \`compileSdk=37.2\`"
+            echo "- **Signing Mode**: \`${SIGNING_MODE}\`"
+            echo "- **V2 Cert**: \`${KSU_EXPECTED_SIZE}\` / \`${KSU_EXPECTED_HASH}\`"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary signing materials
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/ksu-signing"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunstone-kernelsu-${{ env.RELEASE_VERSION }}-min${{ env.ANDROID_MIN_SDK }}-tgt${{ env.ANDROID_TARGET_SDK }}-${{ env.SIGNING_MODE }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_VERSION }}
+          name: "Sunstone KernelSU ${{ env.RELEASE_VERSION }}"
+          files: dist/*
+          generate_release_notes: true

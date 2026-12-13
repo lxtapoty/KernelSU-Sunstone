@@ -1,0 +1,36 @@
+# Build outputs
+*.apk
+*.idsig
+dist/
+build/
+*.jks
+*.keystore
+*.bks
+local.properties
+.gradle/
+obj/
+*.class
+classes/
+dexout/
+
+# Kernel build leftovers
+*.o
+*.mod
+*.mod.c
+Module.symvers.lock
+.tmp_versions/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Device dumps we do not want to publish by accident
+*.log
+
+# Documentation is local-only: markdown files are kept on disk but never
+# published. Run `git add -f <file>.md` if you ever want to commit one.
+*.md
+!/.github/**/*.md
+
