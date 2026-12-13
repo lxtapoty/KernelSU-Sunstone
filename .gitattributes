@@ -6,3 +6,15 @@
 *.py       text eol=lf
 Makefile   text eol=lf
 *.ps1      text eol=crlf
+
+# Patches must stay LF everywhere: git apply compares bytes, and a CRLF patch
+# fails on the Linux runner (that is exactly how ksu_boot.sh once landed with
+# CR characters and broke `sh -n`).
+*.patch    text eol=lf
+*.diff     text eol=lf
+
+# Binaries: never normalise, never diff.
+*.ko       binary
+*.so       binary
+*.apk      binary
+*.jks      binary
