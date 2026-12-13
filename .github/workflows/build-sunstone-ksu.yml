@@ -428,7 +428,8 @@ jobs:
             -PKEYSTORE_FILE="${KEYSTORE_PATH}" \
             -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD_VAL}" \
             -PKEY_ALIAS="${KEY_ALIAS_VAL}" \
-            -PKEY_PASSWORD="${KEY_PASSWORD_VAL}"
+            -PKEY_PASSWORD="${KEY_PASSWORD_VAL}" \
+            -PMANAGER_VERSION_NAME="${RELEASE_VERSION}"
 
       - name: Factory checks (Android 13 SDK gate, ZIP structure, V2 signature & apksigner verify)
         run: |
@@ -442,48 +443,77 @@ jobs:
           cp -f df-kernelsu-port/kernel-module/kernelsu_custom.ko "dist/kernelsu_custom_${RELEASE_VERSION}.ko"
           OUT_APK_ABS="$(realpath "${OUT_APK}")"
 
-          # 1. Android 13 SDK compatibility check via aapt2
-          BADGING="$(aapt2 dump badging "${OUT_APK_ABS}")"
-          echo "${BADGING}" | grep -E "^(package:|minSdkVersion:|sdkVersion:|targetSdkVersion:|native-code:)"
+          # 1. SDK gate. Every failure must state its reason as an ::error::
+          # annotation, because the job log needs authentication to read while
+          # the check-run annotations are public.
+          fail() { echo "::error::$*"; exit 1; }
+
+          BADGING="$(aapt2 dump badging "${OUT_APK_ABS}")" || fail "aapt2 dump badging failed"
+          echo "${BADGING}" | grep -E "^(package:|minSdkVersion:|sdkVersion:|targetSdkVersion:|native-code:)" || true
           # awk reads the whole stream, so pipefail cannot trip over SIGPIPE
           # the way `| head -n 1` does when the producer outruns the reader.
           ACTUAL_MIN_SDK=$(echo "${BADGING}" | sed -nE "s/^(minSdkVersion|sdkVersion):'([0-9]+)'.*/\2/p" | awk 'NR==1')
           ACTUAL_TARGET_SDK=$(echo "${BADGING}" | sed -n "s/^targetSdkVersion:'\([0-9]*\)'.*/\1/p" | awk 'NR==1')
-          test "${ACTUAL_MIN_SDK}" = "${ANDROID_MIN_SDK}"
-          test "${ACTUAL_TARGET_SDK}" = "${ANDROID_TARGET_SDK}"
+          echo "expected minSdk=${ANDROID_MIN_SDK} targetSdk=${ANDROID_TARGET_SDK}; got minSdk=${ACTUAL_MIN_SDK} targetSdk=${ACTUAL_TARGET_SDK}"
+          [ "${ACTUAL_MIN_SDK}" = "${ANDROID_MIN_SDK}" ] \
+            || fail "minSdk mismatch: apk=${ACTUAL_MIN_SDK} expected=${ANDROID_MIN_SDK}"
+          [ "${ACTUAL_TARGET_SDK}" = "${ANDROID_TARGET_SDK}" ] \
+            || fail "targetSdk mismatch: apk=${ACTUAL_TARGET_SDK} expected=${ANDROID_TARGET_SDK}"
           echo "[PASS] Android 13 minSdk & highest targetSdk verified: minSdk=${ACTUAL_MIN_SDK}, targetSdk=${ACTUAL_TARGET_SDK}"
 
           # 2. ZIP structure & V2 signature vs assets/kernelsu.ko match
-          python3 - "${OUT_APK_ABS}" "${KSU_EXPECTED_SIZE}" "${KSU_EXPECTED_HASH}" << 'EOF'
+          python3 - "${OUT_APK_ABS}" "${KSU_EXPECTED_SIZE}" "${KSU_EXPECTED_HASH}" << 'EOF' || exit 1
           import hashlib, struct, sys, zipfile
+
+          def fail(msg):
+              print("::error::" + msg, flush=True)
+              sys.exit(1)
 
           apk_path, exp_size, exp_hash = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
 
           with zipfile.ZipFile(apk_path, "r") as zf:
               infos = {i.filename: i for i in zf.infolist()}
+              print("APK lib entries:", sorted(n for n in infos if n.startswith("lib/"))[:12], flush=True)
               for required, min_bytes in (
                   ("assets/kernelsu.ko", 300_000),
                   ("assets/ksu_boot.sh", 4_000),
                   ("lib/arm64-v8a/libksud.so", 4_000_000),
-                  ("lib/arm64-v8a/libdfroot.so", 100_000),
+                  # libdfroot.so is a PIE executable shipped as a .so; AGP runs
+                  # llvm-strip on it while packaging, taking it from ~127 KB down
+                  # to ~42 KB. The functional check below is the real gate.
+                  ("lib/arm64-v8a/libdfroot.so", 30_000),
                   ("lib/arm64-v8a/libkernelsu.so", 5_000),
                   ("lib/arm64-v8a/libadbroot.so", 5_000),
               ):
-                  assert required in infos, f"Missing APK entry: {required}"
+                  if required not in infos:
+                      have = sorted(n for n in infos if n.startswith("lib/") or n.startswith("assets/"))
+                      fail(f"Missing APK entry: {required}; present: {have[:20]}")
                   sz = infos[required].file_size
-                  assert sz >= min_bytes, f"APK entry too small: {required} ({sz} < {min_bytes})"
-                  print(f"[OK] {required} ({sz} bytes)")
+                  if sz < min_bytes:
+                      fail(f"APK entry too small: {required} ({sz} < {min_bytes})")
+                  print(f"[OK] {required} ({sz} bytes)", flush=True)
               boot_sh = zf.read("assets/ksu_boot.sh")
-              assert b"\r" not in boot_sh, "CRLF detected in assets/ksu_boot.sh"
-              assert exp_hash.encode("ascii") in zf.read("assets/kernelsu.ko"), \
-                  "Expected hash not embedded in assets/kernelsu.ko"
+              if b"\r" in boot_sh:
+                  fail("CRLF detected in assets/ksu_boot.sh")
+              if exp_hash.encode("ascii") not in zf.read("assets/kernelsu.ko"):
+                  fail("Expected cert hash not embedded in assets/kernelsu.ko")
+              # The DirtyFrag trigger must actually carry the handoff module and
+              # must not be the old TCP/dfrootd build. rodata survives stripping.
+              so = zf.read("lib/arm64-v8a/libdfroot.so")
+              if b"bootstrap" not in so:
+                  fail("libdfroot.so does not embed the bootstrap module")
+              for legacy in (b"dfrootd.sh", b"12345", b"nc -s"):
+                  if legacy in so:
+                      fail(f"libdfroot.so still contains legacy payload {legacy!r}")
 
           data = open(apk_path, "rb").read()
           eocd_pos = data.rfind(b"PK\x05\x06")
-          assert eocd_pos != -1, "EOCD not found"
+          if eocd_pos == -1:
+              fail("EOCD not found in APK")
           cd_offset = struct.unpack_from("<I", data, eocd_pos + 16)[0]
           magic_pos = cd_offset - 16
-          assert data[magic_pos:cd_offset] == b"APK Sig Block 42", "APK Sig Block 42 missing"
+          if data[magic_pos:cd_offset] != b"APK Sig Block 42":
+              fail(f"APK Sig Block 42 missing (found {data[magic_pos:cd_offset]!r})")
           block_size = struct.unpack_from("<Q", data, magic_pos - 8)[0]
           pos = cd_offset - block_size
           end = magic_pos - 8
@@ -495,7 +525,8 @@ jobs:
                   v2_block = data[pos + 12 : pos + 8 + pair_len]
                   break
               pos += 8 + pair_len
-          assert v2_block is not None, "APK Signature Scheme v2 block missing"
+          if v2_block is None:
+              fail("APK Signature Scheme v2 block missing")
 
           def read_lp(buf, off):
               ln = struct.unpack_from("<I", buf, off)[0]
@@ -510,8 +541,10 @@ jobs:
 
           actual_size = f"0x{len(cert0):04x}"
           actual_hash = hashlib.sha256(cert0).hexdigest()
-          assert actual_size == exp_size, f"V2 cert size mismatch: {actual_size} != {exp_size}"
-          assert actual_hash == exp_hash, f"V2 cert hash mismatch: {actual_hash} != {exp_hash}"
+          if actual_size != exp_size:
+              fail(f"V2 cert size mismatch: {actual_size} != {exp_size}")
+          if actual_hash != exp_hash:
+              fail(f"V2 cert hash mismatch: {actual_hash} != {exp_hash}")
           print(f"[PASS] V2 cert ({actual_size} / {actual_hash}) 100% matches assets/kernelsu.ko")
           EOF
 

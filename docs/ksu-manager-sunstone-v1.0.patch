@@ -3642,7 +3642,7 @@ index 00000000..d4ee1da6
 +    }
 +}
 diff --git a/manager/build.gradle.kts b/manager/build.gradle.kts
-index 201e6098..7ed7a4ad 100644
+index 201e6098..460a1085 100644
 --- a/manager/build.gradle.kts
 +++ b/manager/build.gradle.kts
 @@ -4,8 +4,8 @@ plugins {
@@ -3656,3 +3656,12 @@ index 201e6098..7ed7a4ad 100644
  extra["androidCompileSdkVersion"] = 37
  extra["androidCompileSdkVersionMinor"] = 2
  extra["androidBuildToolsVersion"] = "37.0.0"
+@@ -13,7 +13,7 @@ extra["androidCompileNdkVersion"] = libs.versions.ndk.get()
+ extra["androidSourceCompatibility"] = JavaVersion.VERSION_21
+ extra["androidTargetCompatibility"] = JavaVersion.VERSION_21
+ extra["managerVersionCode"] = getVersionCode()
+-extra["managerVersionName"] = getVersionName()
++extra["managerVersionName"] = (project.findProperty("MANAGER_VERSION_NAME") as? String)?.takeIf { it.isNotBlank() } ?: getVersionName()
+ 
+ fun getGitCommitCount(): Int {
+     val process = Runtime.getRuntime().exec(arrayOf("git", "rev-list", "--count", "HEAD"))
