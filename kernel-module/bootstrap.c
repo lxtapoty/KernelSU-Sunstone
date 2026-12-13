@@ -115,9 +115,15 @@ static int __init bootstrap_init(void)
 	if (!lookup)
 		return -EINVAL;
 
-	df_insn_patch_text = (insn_patch_t)lookup("insn_patch_text");
+	/*
+	 * The kernel symbol is aarch64_insn_patch_text(); the legacy
+	 * patcher3.ko looked up exactly this name. Getting it wrong only shows
+	 * up as a failed insmod, so build_bootstrap.sh cross-checks every
+	 * runtime lookup against kernel-env/kallsyms.txt.
+	 */
+	df_insn_patch_text = (insn_patch_t)lookup("aarch64_insn_patch_text");
 	if (!df_insn_patch_text) {
-		pr_err("bootstrap: insn_patch_text not found\n");
+		pr_err("bootstrap: aarch64_insn_patch_text not found\n");
 		return -ENOENT;
 	}
 
