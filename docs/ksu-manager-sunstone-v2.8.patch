@@ -1,0 +1,21 @@
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index a1cbc4f..0c7fef4 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -267,6 +267,16 @@ public final class DfService extends Service {
+ 
+         if (isRunning()) {
+             DfLog.i(COMP, "watchdog already running, action=" + action);
++            // ksu_boot.sh starts this service on every boot; startForeground()
++            // re-posts the placeholder text, which used to overwrite the real
++            // "KernelSU 在线" status. Re-assert it off the main thread.
++            submitAction(() -> {
++                try {
++                    refreshNotification(this, "KernelSU " + DfShell.ksuSummary());
++                } catch (Throwable t) {
++                    DfLog.w(COMP, "status refresh after start failed: " + t);
++                }
++            });
+             if (ACTION_RESET_AND_ACTIVATE.equals(action)) {
+                 submitManualReset();
+             } else if (action != null) {
