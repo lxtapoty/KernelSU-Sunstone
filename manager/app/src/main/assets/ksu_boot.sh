@@ -1,0 +1,464 @@
+#!/system/bin/sh
+# ksu_boot.sh - Three-stage anti-brick handoff script for KernelSU insmod + stage triggers.
+# Launched as uid 0 by the DirtyFrag trigger right after bootstrap.ko loads,
+
+export PATH="/system/bin:/vendor/bin:/sbin:/system/xbin:$PATH"
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+case "$SCRIPT_DIR" in
+    /data/user/*/files|/data/data/*/files)
+        APP_FILES="$SCRIPT_DIR"
+        ;;
+    *)
+        APP_FILES="/data/user/0/me.weishu.kernelsu/files"
+        ;;
+esac
+
+APP_PKG=$(basename "$(dirname "$APP_FILES")" 2>/dev/null)
+[ -n "$APP_PKG" ] || APP_PKG="me.weishu.kernelsu"
+
+LOG="$APP_FILES/.ksuboot.log"
+ATTEMPT_FILE="$APP_FILES/.ksu_attempt"
+LOADED_FILE="$APP_FILES/.ksu_loaded"
+NOW_FLAG="$APP_FILES/.ksu_now"
+LOCK_DIR="$APP_FILES/.ksu_boot.lock"
+DISABLE_FLAG="/data/local/tmp/.disable_ksu"
+KSU_KO="$APP_FILES/kernelsu.ko"
+KSUD="/data/adb/ksud"
+RC="/system/bin/runcon u:r:shell:s0"
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+
+LOCK_OWNED=0
+KPTR_DIRTY=0
+ORIG_KPTR=""
+
+NOW_MODE=0
+for arg in "$@"; do
+    case "$arg" in
+        --now) NOW_MODE=1 ;;
+    esac
+done
+
+APPU=$(stat -c %u "$APP_FILES" 2>/dev/null | tr -cd '0-9')
+if [ -z "$APPU" ]; then
+    APPU=$(ls -nd "$APP_FILES" 2>/dev/null | tr -s ' ' | cut -d ' ' -f 3 | tr -cd '0-9')
+fi
+
+rotate_log_if_needed() {
+    if [ -f "$LOG" ]; then
+        _sz=$(wc -c < "$LOG" 2>/dev/null | tr -cd '0-9')
+        if [ -n "$_sz" ] && [ "$_sz" -gt 262144 ]; then
+            mv -f "$LOG" "$LOG.1" 2>/dev/null || : > "$LOG"
+            [ -n "$APPU" ] && chown "$APPU:$APPU" "$LOG.1" 2>/dev/null
+            chmod 644 "$LOG.1" 2>/dev/null
+        fi
+    fi
+}
+
+log_msg() {
+    _ts=$(date '+%m-%d %H:%M:%S' 2>/dev/null)
+    echo "$_ts [ksu_boot] $*" >> "$LOG" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$LOG" 2>/dev/null
+    chmod 644 "$LOG" 2>/dev/null
+    /system/bin/log -t DFL "ksu_boot: $*" 2>/dev/null || true
+}
+
+cleanup_on_exit() {
+    if [ "$KPTR_DIRTY" -eq 1 ] && [ -n "$ORIG_KPTR" ]; then
+        echo "$ORIG_KPTR" > /proc/sys/kernel/kptr_restrict 2>/dev/null
+        KPTR_DIRTY=0
+    fi
+    if [ "$LOCK_OWNED" -eq 1 ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        LOCK_OWNED=0
+    fi
+}
+trap cleanup_on_exit EXIT
+trap 'cleanup_on_exit; exit 130' INT
+trap 'cleanup_on_exit; exit 143' TERM
+trap 'cleanup_on_exit; exit 129' HUP
+
+touch_lock_heartbeat() {
+    if [ "$LOCK_OWNED" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
+        touch "$LOCK_DIR/pid" "$LOCK_DIR" 2>/dev/null || true
+    fi
+}
+
+is_old_lock_alive() {
+    _old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')
+    if [ -z "$_old_pid" ]; then
+        sleep 1
+        _old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')
+    fi
+    [ -n "$_old_pid" ] || return 1
+
+    _old_boot=$(cat "$LOCK_DIR/boot_id" 2>/dev/null)
+    if [ -n "$BOOT_ID" ] && [ -n "$_old_boot" ] && [ "$_old_boot" != "$BOOT_ID" ]; then
+        return 1
+    fi
+
+    [ -d "/proc/$_old_pid" ] || return 1
+    if [ -r "/proc/$_old_pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$_old_pid/cmdline" 2>/dev/null | grep -q 'ksu_boot' && return 0
+        return 1
+    fi
+    return 0
+}
+
+acquire_lock() {
+    # Wait briefly if CE storage ($APP_FILES) is not yet writable before FBE unlock.
+    _w=0
+    while [ ! -d "$APP_FILES" ] && [ "$_w" -lt 60 ]; do
+        sleep 2
+        _w=$((_w + 2))
+    done
+
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        LOCK_OWNED=1
+    else
+        if is_old_lock_alive; then
+            _old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')
+            log_msg "another ksu_boot.sh instance (pid=${_old_pid:-unknown}) is already active; exiting"
+            exit 0
+        fi
+        log_msg "clearing stale lock dir"
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            LOCK_OWNED=1
+        else
+            log_msg "lock contention detected; exiting"
+            exit 0
+        fi
+    fi
+    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null
+    [ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$LOCK_DIR/boot_id" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$LOCK_DIR" "$LOCK_DIR/pid" "$LOCK_DIR/boot_id" 2>/dev/null
+    chmod 755 "$LOCK_DIR" 2>/dev/null
+    chmod 644 "$LOCK_DIR/pid" "$LOCK_DIR/boot_id" 2>/dev/null
+}
+
+write_attempt() {
+    _tmp="$APP_FILES/.ksu_attempt.sh.tmp.$$"
+    printf '%s\n' "$1" > "$_tmp" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$_tmp" 2>/dev/null
+    chmod 644 "$_tmp" 2>/dev/null
+    mv -f "$_tmp" "$ATTEMPT_FILE" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$ATTEMPT_FILE" 2>/dev/null
+    chmod 644 "$ATTEMPT_FILE" 2>/dev/null
+    sync
+}
+
+# Records a successful load for the current boot. The app cannot exec su until
+# it re-forks after the module is up, so this marker is the only reliable way
+# for it to tell "module is loaded, this process is stale" from "no root yet".
+write_loaded() {
+    _tmp="$APP_FILES/.ksu_loaded.sh.tmp.$$"
+    printf '%s\n' "$BOOT_ID" > "$_tmp" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$_tmp" 2>/dev/null
+    chmod 644 "$_tmp" 2>/dev/null
+    mv -f "$_tmp" "$LOADED_FILE" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$LOADED_FILE" 2>/dev/null
+    chmod 644 "$LOADED_FILE" 2>/dev/null
+    sync
+}
+
+read_attempt() {
+    _v=$(head -n 1 "$ATTEMPT_FILE" 2>/dev/null | tr -cd '0-9')
+    [ -n "$_v" ] || _v=0
+    echo "$_v"
+}
+
+is_ksu_online() {
+    [ -x "$KSUD" ] || return 1
+    _ver=$("$KSUD" debug version 2>/dev/null)
+    [ $? -eq 0 ] || return 1
+    [ -n "$_ver" ] || return 1
+    if printf '%s\n' "$_ver" | grep -qiE '(^|[^0-9])0$|not installed|failed|error|denied'; then
+        return 1
+    fi
+    printf '%s\n' "$_ver" | grep -qE '[1-9][0-9]*'
+}
+
+cleanup_bootstrap() {
+    # Drop the lock *before* unloading the module: rmmod closes the temporary
+    # SELinux window, and after that this process can no longer write to the
+    # app's private dir (the EXIT trap used to fail silently, leaving a stale
+    # lock behind and a strike counter that was never reset).
+    if [ "$LOCK_OWNED" -eq 1 ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        LOCK_OWNED=0
+    fi
+    rmmod bootstrap 2>/dev/null || rmmod patcher3 2>/dev/null || true
+}
+
+extract_ksud() {
+    if [ -x "$KSUD" ]; then
+        log_msg "reusing existing executable $KSUD"
+        return 0
+    fi
+
+    mkdir -p /data/adb 2>/dev/null
+    chmod 755 /data/adb 2>/dev/null
+
+    for pkg in "$APP_PKG" me.weishu.kernelsu com.rifsxd.ksunext; do
+        [ -n "$pkg" ] || continue
+        _p=""
+        if [ -x /system/bin/runcon ]; then
+            _p=$($RC cmd package path "$pkg" 2>/dev/null | sed -n 's/^package://p' | head -n 1)
+        fi
+        if [ -z "$_p" ]; then
+            _p=$(cmd package path "$pkg" 2>/dev/null | sed -n 's/^package://p' | head -n 1)
+        fi
+        if [ -z "$_p" ]; then
+            _p=$(pm path "$pkg" 2>/dev/null | sed -n 's/^package://p' | head -n 1)
+        fi
+        [ -n "$_p" ] || continue
+
+        _dir=$(dirname "$_p")
+        if [ -f "$_dir/lib/arm64/libksud.so" ]; then
+            cp -f "$_dir/lib/arm64/libksud.so" "$KSUD.tmp" 2>/dev/null || continue
+            chmod 755 "$KSUD.tmp" 2>/dev/null
+            mv -f "$KSUD.tmp" "$KSUD" 2>/dev/null
+            log_msg "extracted ksud from $_dir/lib/arm64/libksud.so ($pkg)"
+            return 0
+        fi
+        if [ -f "$_p" ]; then
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -p "$_p" lib/arm64-v8a/libksud.so > "$KSUD.tmp" 2>/dev/null
+            elif [ -x /vendor/bin/toybox_vendor ]; then
+                /vendor/bin/toybox_vendor unzip -p "$_p" lib/arm64-v8a/libksud.so > "$KSUD.tmp" 2>/dev/null
+            fi
+            if [ -s "$KSUD.tmp" ]; then
+                chmod 755 "$KSUD.tmp" 2>/dev/null
+                mv -f "$KSUD.tmp" "$KSUD" 2>/dev/null
+                log_msg "extracted ksud from base.apk ($pkg)"
+                return 0
+            fi
+            rm -f "$KSUD.tmp" 2>/dev/null
+        fi
+    done
+
+    [ -x "$KSUD" ] && return 0
+    return 1
+}
+
+acquire_lock
+rotate_log_if_needed
+
+# Consume one-shot manual trigger flag ONLY after lock acquisition.
+if [ -f "$NOW_FLAG" ]; then
+    NOW_MODE=1
+    rm -f "$NOW_FLAG" 2>/dev/null
+fi
+
+log_msg "start pid=$$ pkg=$APP_PKG now=$NOW_MODE"
+
+# Do NOT clear /dev/df23 here: the shellcode already unlinks it when insmod
+# fails, and removing it after a *successful* load lets the still-running
+# trigger fire again, which spawns a duplicate ksu_boot.sh and stray insmods.
+dmesg > "$APP_FILES/.dmesg.log" 2>/dev/null || true
+
+# Debug-only root channel requested by the manager (it writes .dfdoas_path
+# when it is debuggable). Serves the app's uid over a 0600 unix socket so the
+# manager does not depend on sucompat accepting its process.
+DOAS_BIN=$(cat "$APP_FILES/.dfdoas_path" 2>/dev/null | tr -d '\r\n')
+if [ -n "$DOAS_BIN" ] && [ -x "$DOAS_BIN" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$DOAS_BIN" "$APP_FILES/.dfchan" "$APPU" >>"$LOG" 2>&1 &
+    else
+        "$DOAS_BIN" "$APP_FILES/.dfchan" "$APPU" >>"$LOG" 2>&1 &
+    fi
+    log_msg "root channel requested: $DOAS_BIN"
+fi
+
+# --- Circuit Breaker 1: Safe Mode & Manual Emergency Disable ---
+SAFE1=$(getprop ro.boot.safe_mode 2>/dev/null)
+SAFE2=$(getprop persist.sys.safemode 2>/dev/null)
+SAFE3=$(getprop ro.sys.safemode 2>/dev/null)
+if [ "$SAFE1" = "1" ] || [ "$SAFE2" = "1" ] || [ "$SAFE3" = "1" ] || [ -f "$DISABLE_FLAG" ]; then
+    log_msg "BREAKER-1 tripped (safe_mode=$SAFE1/$SAFE2/$SAFE3 disable_flag=$([ -f "$DISABLE_FLAG" ] && echo 1 || echo 0)), aborting"
+    cleanup_bootstrap
+    exit 0
+fi
+
+# --- Circuit Breaker 2: FBE Unlock Wait (bounded 600s) & 45s Boot-Loop Escape Window ---
+if [ "$NOW_MODE" -eq 0 ]; then
+    log_msg "waiting for sys.boot_completed=1 and FBE unlock..."
+    _waited=0
+    while :; do
+        touch_lock_heartbeat
+        if [ -f "$NOW_FLAG" ]; then
+            NOW_MODE=1
+            rm -f "$NOW_FLAG" 2>/dev/null
+            log_msg "--now flag detected during FBE wait; proceeding immediately"
+            break
+        fi
+        _bc=$(getprop sys.boot_completed 2>/dev/null)
+        _ce=$(getprop sys.user.0.ce_available 2>/dev/null)
+        if [ "$_bc" = "1" ] && { [ -d /sdcard/Android ] || [ -d /data/media/0/Android ] || [ "$_ce" = "true" ]; }; then
+            break
+        fi
+        if [ -f "$DISABLE_FLAG" ]; then
+            log_msg "BREAKER-1 tripped during wait, aborting"
+            cleanup_bootstrap
+            exit 0
+        fi
+        if [ "$_waited" -ge 600 ]; then
+            log_msg "ERROR: FBE wait timed out after 600s; aborting cleanly"
+            cleanup_bootstrap
+            exit 1
+        fi
+        sleep 2
+        _waited=$((_waited + 2))
+    done
+
+    if [ "$NOW_MODE" -eq 0 ]; then
+        log_msg "FBE ready; entering 45s escape window..."
+        _esc=0
+        while [ "$_esc" -lt 45 ]; do
+            touch_lock_heartbeat
+            if [ -f "$DISABLE_FLAG" ]; then
+                log_msg "BREAKER-1 tripped during escape window, aborting"
+                cleanup_bootstrap
+                exit 0
+            fi
+            if [ -f "$NOW_FLAG" ]; then
+                rm -f "$NOW_FLAG" 2>/dev/null
+                log_msg "--now flag detected during escape window; skipping remaining wait"
+                break
+            fi
+            sleep 3
+            _esc=$((_esc + 3))
+        done
+    fi
+else
+    log_msg "--now set: skipping boot wait and 45s escape window"
+fi
+
+# --- Idempotency Check: Already Online ---
+if is_ksu_online; then
+    log_msg "KernelSU already online; resetting attempt counter and exiting"
+    write_attempt 0
+    cleanup_bootstrap
+    exit 0
+fi
+
+# --- Circuit Breaker 3: Crash Strike Counter (>= 2 trips fuse) ---
+COUNT=$(read_attempt)
+if [ "$COUNT" -ge 2 ]; then
+    log_msg "CRITICAL: BREAKER-3 tripped (.ksu_attempt=$COUNT >= 2), refusing to load kernelsu.ko!"
+    cleanup_bootstrap
+    exit 1
+fi
+
+if [ ! -f "$KSU_KO" ]; then
+    log_msg "ERROR: kernelsu.ko not found at $KSU_KO"
+    cleanup_bootstrap
+    exit 1
+fi
+
+if ! extract_ksud; then
+    log_msg "ERROR: could not find or extract libksud.so from KernelSU Manager"
+    cleanup_bootstrap
+    exit 1
+fi
+
+# Increment strike counter and force sync BEFORE touching kernel memory.
+NEXT_COUNT=$((COUNT + 1))
+write_attempt "$NEXT_COUNT"
+log_msg "strike counter armed: $COUNT -> $NEXT_COUNT (synced)"
+
+# --- Load kernelsu.ko (idempotent if already present in /proc/modules) ---
+INSMOD_RC=0
+if grep -q '^kernelsu ' /proc/modules 2>/dev/null; then
+    log_msg "kernelsu module already loaded in /proc/modules; skipping insmod"
+else
+    ORIG_KPTR=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null)
+    [ -n "$ORIG_KPTR" ] || ORIG_KPTR=2
+    KPTR_DIRTY=1
+    echo 0 > /proc/sys/kernel/kptr_restrict 2>/dev/null
+
+    log_msg "running: $KSUD insmod $KSU_KO"
+    "$KSUD" insmod "$KSU_KO" >> "$LOG" 2>&1
+    INSMOD_RC=$?
+
+    echo "$ORIG_KPTR" > /proc/sys/kernel/kptr_restrict 2>/dev/null
+    KPTR_DIRTY=0
+    log_msg "insmod finished rc=$INSMOD_RC (kptr_restrict restored to $ORIG_KPTR)"
+    dmesg 2>/dev/null | tail -n 200 >> "$APP_FILES/.dmesg.log" 2>/dev/null || true
+fi
+
+if [ "$INSMOD_RC" -ne 0 ]; then
+    # EEXIST: the module hides itself from /proc/modules, so the "already loaded"
+    # probe above cannot see it. If KernelSU already answers, this is a success
+    # and must not burn a strike (two of those would trip the app's breaker).
+    if is_ksu_online; then
+        log_msg "insmod rc=$INSMOD_RC but KernelSU already responds; treating as loaded"
+    else
+        log_msg "ERROR: insmod failed rc=$INSMOD_RC; leaving strike counter at $NEXT_COUNT"
+        cleanup_bootstrap
+        exit "$INSMOD_RC"
+    fi
+fi
+
+# --- Trigger KernelSU boot stages in order ---
+touch_lock_heartbeat
+log_msg "running: $KSUD post-fs-data"
+"$KSUD" post-fs-data >> "$LOG" 2>&1 || log_msg "warn: ksud post-fs-data rc=$?"
+
+log_msg "running: $KSUD services"
+"$KSUD" services >> "$LOG" 2>&1 || log_msg "warn: ksud services rc=$?"
+
+log_msg "running: $KSUD boot-completed"
+"$KSUD" boot-completed >> "$LOG" 2>&1 || log_msg "warn: ksud boot-completed rc=$?"
+
+# --- Keep-alive hardening (best effort, never fails the boot) ---
+# Doze whitelist + background appops keep HyperOS from freezing the watchdog,
+# and an explicit service start covers the case where the boot receiver was
+# blocked. Both need Binder, so run them under u:r:shell:s0.
+if [ -x /system/bin/cmd ]; then
+    if $RC /system/bin/cmd deviceidle whitelist +"$APP_PKG" >/dev/null 2>&1; then
+        log_msg "doze whitelist: $APP_PKG"
+    else
+        log_msg "warn: doze whitelist failed for $APP_PKG"
+    fi
+    $RC /system/bin/cmd appops set "$APP_PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+fi
+# The service is not exported, so the shell cannot start it directly; poke the
+# exported receiver instead (it starts the watchdog as the app itself).
+if $RC /system/bin/am broadcast -a com.ghost.df.action.WAKE \
+        -n "$APP_PKG/com.ghost.df.BootReceiver" >/dev/null 2>&1; then
+    log_msg "watchdog wake broadcast sent"
+else
+    log_msg "warn: watchdog wake broadcast failed"
+fi
+
+# --- Survival Verification (30s) ---
+# Keep the SELinux window open until the verdict is written: the strike counter
+# reset has to land on disk, which is impossible once rmmod has closed it.
+log_msg "waiting 30s survival check before clearing strike counter..."
+_surv=0
+while [ "$_surv" -lt 30 ]; do
+    touch_lock_heartbeat
+    sleep 5
+    _surv=$((_surv + 5))
+done
+
+SURVIVED=1
+if is_ksu_online; then
+    write_attempt 0
+    write_loaded
+    log_msg "survival check passed and KSU online; .ksu_attempt reset to 0"
+else
+    SURVIVED=0
+    log_msg "WARNING: survival check ended but KSU not online; keeping .ksu_attempt=$NEXT_COUNT"
+fi
+
+# Unload bootstrap LKM after the handoff completes (drops the lock first).
+cleanup_bootstrap
+log_msg "bootstrap cleanup done"
+
+if [ "$SURVIVED" -eq 1 ]; then
+    exit 0
+fi
+exit 1

@@ -397,12 +397,6 @@ jobs:
               sys.exit(1)
           PYEOF
 
-          mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
-          cp -f "${SO}" KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
-          chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
-
-          # Stage the shared binaries for the debug job (same workflow).
-          PREBUILT="${GITHUB_WORKSPACE}/prebuilt"
           mkdir -p "${PREBUILT}"
           cp -f "${SO}" "${PREBUILT}/libdfroot.so"
           cp -f "${DOAS}" "${PREBUILT}/libdfdoas.so"
@@ -418,24 +412,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Integrate Sunstone patch, assets & official libksud.so into KernelSU Manager
+      - name: Materialize Sunstone manager, assets & official libksud.so
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # Apply every Sunstone manager patch in version order (v1.0 adds the
-          # launcher, v1.1 layers follow-up fixes on top of it).
-          shopt -s nullglob
-          PATCHES=("${GITHUB_WORKSPACE}"/df-kernelsu-port/docs/ksu-manager-sunstone-*.patch)
-          if [ ${#PATCHES[@]} -eq 0 ]; then
-            echo "::error::no ksu-manager-sunstone-*.patch found"
-            exit 1
-          fi
-          for PATCH_FILE in "${PATCHES[@]}"; do
-            echo "applying $(basename "${PATCH_FILE}")"
-            git -C KernelSU apply --check "${PATCH_FILE}"
-            git -C KernelSU apply "${PATCH_FILE}"
-          done
+          # The patched manager project is vendored in this repository (no more
+          # patch files): drop it over the KernelSU checkout so the build uses
+          # exactly the sources we review and test.
+          rm -rf KernelSU/manager
+          cp -a df-kernelsu-port/manager KernelSU/manager
+
+          PREBUILT="${GITHUB_WORKSPACE}/prebuilt"
+          cp -f "${PREBUILT}/kernelsu_custom.ko" KernelSU/manager/app/src/main/assets/kernelsu.ko
+          mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
+          cp -f "${PREBUILT}/libdfroot.so" KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
+          chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
 
           # v1.1: the home screen must poll KernelSU after an activation so the
           # status card leaves "unsupported" without a manual refresh.
@@ -748,6 +740,7 @@ jobs:
           name: "KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12R Pro (sunstone)"
           files: dist/*
           fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-pre') }}
           body: |
             **KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12R Pro (sunstone)**
 
@@ -771,7 +764,7 @@ jobs:
             - `SHA256SUMS.txt` — 校验和
 
 # ---------------------------------------------------------------------------
-  # Debug build: same manager patches, but android:debuggable=true so the
+  # Debug build: same vendored manager sources, but android:debuggable=true so the
   # device can be inspected with `adb shell run-as me.weishu.kernelsu` even
   # when it has no root. It also ships the dfdoas root channel, which
   # ksu_boot.sh starts only when the debuggable build asks for it (release
@@ -892,7 +885,7 @@ jobs:
           name: sunstone-prebuilt
           path: prebuilt
 
-      - name: Prepare KernelSU manager (patches, prebuilt binaries, libksud)
+      - name: Materialize Sunstone manager (vendored sources, prebuilt binaries, libksud)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -901,17 +894,8 @@ jobs:
           git -C KernelSU checkout "${KSU_REF}"
           git -C KernelSU log -n 1 --oneline
 
-          shopt -s nullglob
-          PATCHES=("${GITHUB_WORKSPACE}"/df-kernelsu-port/docs/ksu-manager-sunstone-*.patch)
-          if [ ${#PATCHES[@]} -eq 0 ]; then
-            echo "::error::no ksu-manager-sunstone-*.patch found"
-            exit 1
-          fi
-          for PATCH_FILE in "${PATCHES[@]}"; do
-            echo "applying $(basename "${PATCH_FILE}")"
-            git -C KernelSU apply --check "${PATCH_FILE}"
-            git -C KernelSU apply "${PATCH_FILE}"
-          done
+          rm -rf KernelSU/manager
+          cp -a df-kernelsu-port/manager KernelSU/manager
           sh -n KernelSU/manager/app/src/main/assets/ksu_boot.sh
           ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
 
