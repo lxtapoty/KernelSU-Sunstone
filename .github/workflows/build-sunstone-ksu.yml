@@ -397,6 +397,7 @@ jobs:
               sys.exit(1)
           PYEOF
 
+          PREBUILT="${GITHUB_WORKSPACE}/prebuilt"
           mkdir -p "${PREBUILT}"
           cp -f "${SO}" "${PREBUILT}/libdfroot.so"
           cp -f "${DOAS}" "${PREBUILT}/libdfdoas.so"
