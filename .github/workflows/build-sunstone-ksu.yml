@@ -468,14 +468,36 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew :app:assembleRelease --no-daemon \
-            -PANDROID_MIN_SDK="${ANDROID_MIN_SDK}" \
-            -PANDROID_TARGET_SDK="${ANDROID_TARGET_SDK}" \
-            -PKEYSTORE_FILE="${KEYSTORE_PATH}" \
-            -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD_VAL}" \
-            -PKEY_ALIAS="${KEY_ALIAS_VAL}" \
-            -PKEY_PASSWORD="${KEY_PASSWORD_VAL}" \
+          # The Kotlin/AGP plugin markers occasionally fail to resolve from the
+          # plugin portal on a fresh runner (seen as "Plugin ... was not found"),
+          # which is a transient CDN problem, not a build error. Retry a few
+          # times with generous HTTP timeouts before failing the release.
+          GRADLE_ARGS=(
+            :app:assembleRelease --no-daemon
+            -PANDROID_MIN_SDK="${ANDROID_MIN_SDK}"
+            -PANDROID_TARGET_SDK="${ANDROID_TARGET_SDK}"
+            -PKEYSTORE_FILE="${KEYSTORE_PATH}"
+            -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD_VAL}"
+            -PKEY_ALIAS="${KEY_ALIAS_VAL}"
+            -PKEY_PASSWORD="${KEY_PASSWORD_VAL}"
             -PMANAGER_VERSION_NAME="${RELEASE_VERSION}"
+            -Dorg.gradle.internal.http.connectionTimeout=120000
+            -Dorg.gradle.internal.http.socketTimeout=120000
+          )
+          for attempt in 1 2 3; do
+            echo "::group::gradle assembleRelease (attempt ${attempt}/3)"
+            if ./gradlew "${GRADLE_ARGS[@]}"; then
+              echo "::endgroup::"
+              break
+            fi
+            echo "::endgroup::"
+            if [ "${attempt}" -eq 3 ]; then
+              echo "::error::gradle assembleRelease failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in 30s"
+            sleep 30
+          done
 
       - name: Factory checks (Android 13 SDK gate, ZIP structure, V2 signature & apksigner verify)
         run: |
