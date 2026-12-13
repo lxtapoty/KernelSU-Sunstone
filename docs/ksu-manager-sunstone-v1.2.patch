@@ -1,0 +1,284 @@
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index cfd6a92..992d367 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -338,6 +338,14 @@ public final class DfService extends Service {
+         DfLog.event(COMP, "root-ready", summary);
+         DfLog.syncBootLog(this, ExploitRunner.bootLogFile(this));
+         refreshNotification(this, "KernelSU 已就绪 · " + summary);
++        try {
++            // HyperOS blocks BOOT_COMPLETED for apps whose auto-start switch is
++            // off, which silently kills the watchdog after a reboot. Re-assert
++            // it once the root channel is up (throttled inside the helper).
++            KeepAliveHelper.ensureAutoStart(this);
++        } catch (Throwable t) {
++            DfLog.w(COMP, "keepalive auto-start hook failed: " + t);
++        }
+     }
+ 
+     private void recoverOnce() {
+diff --git a/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java b/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java
+index 399f3c8..a8d72c8 100644
+--- a/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java
++++ b/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java
+@@ -6,12 +6,16 @@ import android.app.PendingIntent;
+ import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
++import android.content.SharedPreferences;
+ import android.net.Uri;
+ import android.os.Build;
+ import android.os.PowerManager;
+ import android.os.SystemClock;
+ import android.provider.Settings;
+ 
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
+ /**
+  * Standard Android & HyperOS/MIUI background keep-alive helper:
+  * - Battery optimization whitelist check & request
+@@ -23,11 +27,148 @@ import android.provider.Settings;
+ public final class KeepAliveHelper {
+     private static final String COMP = "keepalive";
+     private static final int ALARM_REQ_CODE = 0xDF10;
++
++    /** HyperOS keeps the auto-start switch in the LBE AuthManager permission DB. */
++    public static final int AUTOSTART_ALLOWED = 0;
++    public static final int AUTOSTART_DENIED = 1;
++    public static final int AUTOSTART_UNKNOWN = 2;
++    /** com.miui.permission.PermissionManager.PERM_ID_AUTOSTART */
++    private static final long MIUI_AUTOSTART_BIT = 16384L;
++    private static final String MIUI_PERM_URI = "content://com.lbe.security.miui.permmgr/active";
++    private static final String MIUI_AUTH_PKG = "com.lbe.security.miui";
++    private static final Pattern ROW_ACCEPT = Pattern.compile("userAccept\\s*=\\s*(-?\\d+)");
++    private static final Pattern ROW_REJECT = Pattern.compile("userReject\\s*=\\s*(-?\\d+)");
++    private static volatile int sHyperOs = -1;
++
++    private static final String PREF_FILE = "df_keepalive";
++    private static final String PREF_AUTOSTART_AT = "autostart_at";
++    private static final long AUTOSTART_RETRY_MS = 10L * 60L * 1000L;
++
+     public static final long ALARM_INTERVAL_MS = 15L * 60L * 1000L;
+ 
+     private KeepAliveHelper() {
+     }
+ 
++    /** True on MIUI/HyperOS, where auto-start is managed by com.lbe.security.miui. */
++    public static boolean isHyperOs(Context context) {
++        int cached = sHyperOs;
++        if (cached >= 0) {
++            return cached == 1;
++        }
++        boolean hyper = false;
++        if (context != null) {
++            try {
++                context.getPackageManager().getPackageInfo(MIUI_AUTH_PKG, 0);
++                hyper = true;
++            } catch (Throwable ignored) {
++            }
++        }
++        if (!hyper) {
++            try {
++                Class<?> sp = Class.forName("android.os.SystemProperties");
++                Object name = sp.getMethod("get", String.class).invoke(null, "ro.miui.ui.version.name");
++                hyper = name instanceof String && !((String) name).isEmpty();
++            } catch (Throwable ignored) {
++            }
++        }
++        sHyperOs = hyper ? 1 : 0;
++        return hyper;
++    }
++
++    /** Returns AUTOSTART_ALLOWED / AUTOSTART_DENIED / AUTOSTART_UNKNOWN for this app. */
++    public static int queryAutoStart(Context context) {
++        long[] row = readAutoStartRow(context);
++        if (row == null) {
++            return AUTOSTART_UNKNOWN;
++        }
++        if ((row[0] & MIUI_AUTOSTART_BIT) != 0) {
++            return AUTOSTART_ALLOWED;
++        }
++        return AUTOSTART_DENIED;
++    }
++
++    /**
++     * Flips the HyperOS auto-start switch for this app through the AuthManager
++     * provider (root required: the provider is protected by a MIUI signature
++     * permission). Returns true when the new state is verified on read-back.
++     */
++    public static boolean setAutoStart(Context context, boolean allow) {
++        if (context == null) {
++            return false;
++        }
++        String pkg = context.getPackageName();
++        long[] row = readAutoStartRow(context);
++        if (row == null) {
++            DfLog.w(COMP, "autostart row unavailable for " + pkg);
++            return false;
++        }
++        long accept = row[0];
++        long reject = row[1];
++        if (allow) {
++            accept |= MIUI_AUTOSTART_BIT;
++            reject &= ~MIUI_AUTOSTART_BIT;
++        } else {
++            accept &= ~MIUI_AUTOSTART_BIT;
++            reject |= MIUI_AUTOSTART_BIT;
++        }
++        String cmd = "content update --uri " + MIUI_PERM_URI
++                + " --where \"pkgName = '" + pkg + "' AND userId = 0\""
++                + " --bind userAccept:l:" + accept
++                + " --bind userReject:l:" + reject
++                + " --bind lastConfigured:l:$(date +%s)000";
++        String out = DfShell.exec(cmd, 20000);
++        int state = queryAutoStart(context);
++        boolean ok = allow ? state == AUTOSTART_ALLOWED : state == AUTOSTART_DENIED;
++        DfLog.i(COMP, "autostart " + (allow ? "enable" : "disable") + " " + pkg
++                + " -> " + state + (ok ? " ok" : " failed")
++                + (out == null || out.trim().isEmpty() ? "" : " [" + out.trim() + "]"));
++        return ok;
++    }
++
++    /** Re-asserts the auto-start switch (throttled) after the root channel is up. */
++    public static void ensureAutoStart(Context context) {
++        if (context == null || !isHyperOs(context)) {
++            return;
++        }
++        try {
++            SharedPreferences sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
++            long now = System.currentTimeMillis();
++            if (now - sp.getLong(PREF_AUTOSTART_AT, 0L) < AUTOSTART_RETRY_MS) {
++                return;
++            }
++            sp.edit().putLong(PREF_AUTOSTART_AT, now).apply();
++        } catch (Throwable ignored) {
++        }
++        if (queryAutoStart(context) == AUTOSTART_ALLOWED) {
++            return;
++        }
++        if (!setAutoStart(context, true)) {
++            DfLog.w(COMP, "auto-start still disabled after write attempt");
++        }
++    }
++
++    private static long[] readAutoStartRow(Context context) {
++        if (context == null || !isHyperOs(context)) {
++            return null;
++        }
++        String pkg = context.getPackageName();
++        String out = DfShell.exec("content query --uri " + MIUI_PERM_URI + "/" + pkg
++                + " --projection userAccept:userReject", 20000);
++        if (out == null || out.isEmpty()) {
++            return null;
++        }
++        Matcher acc = ROW_ACCEPT.matcher(out);
++        Matcher rej = ROW_REJECT.matcher(out);
++        if (!acc.find() || !rej.find()) {
++            return null;
++        }
++        try {
++            return new long[]{Long.parseLong(acc.group(1)), Long.parseLong(rej.group(1))};
++        } catch (NumberFormatException nfe) {
++            return null;
++        }
++    }
++
+     public static boolean isIgnoringBatteryOptimizations(Context context) {
+         if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+             return true;
+diff --git a/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt b/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt
+index 2f78e97..dc3046f 100644
+--- a/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt
++++ b/manager/app/src/main/java/me/weishu/kernelsu/ui/screen/home/SunstoneCard.kt
+@@ -55,6 +55,8 @@ private data class SunstoneUiStatus(
+     val nativeRunnerPresent: Boolean = true,
+     val batteryWhitelisted: Boolean = false,
+     val notificationsEnabled: Boolean = false,
++    val hyperOs: Boolean = false,
++    val autoStart: Int = KeepAliveHelper.AUTOSTART_UNKNOWN,
+     val lastLogLine: String = "",
+ )
+ 
+@@ -97,6 +99,12 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
+                 val runnerPresent = ExploitRunner.isNativeRunnerPresent(context)
+                 val batteryOk = KeepAliveHelper.isIgnoringBatteryOptimizations(context)
+                 val notifOk = KeepAliveHelper.areNotificationsEnabled(context)
++                val hyper = KeepAliveHelper.isHyperOs(context)
++                val autoStart = if (hyper) {
++                    KeepAliveHelper.queryAutoStart(context)
++                } else {
++                    KeepAliveHelper.AUTOSTART_UNKNOWN
++                }
+                 val tailLines = DfLog.tail(3)
+                 val lastLine = tailLines.lastOrNull()?.take(120).orEmpty()
+                 SunstoneUiStatus(
+@@ -110,6 +118,8 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
+                     nativeRunnerPresent = runnerPresent,
+                     batteryWhitelisted = batteryOk,
+                     notificationsEnabled = notifOk,
++                    hyperOs = hyper,
++                    autoStart = autoStart,
+                     lastLogLine = lastLine,
+                 )
+             } catch (ce: CancellationException) {
+@@ -198,6 +208,30 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
+                 KeepAliveHelper.requestIgnoreBatteryOptimizations(context)
+                 Toast.makeText(context, "请允许忽略电池优化（无限制）", Toast.LENGTH_LONG).show()
+             }
++            status.hyperOs -> {
++                // Flip the HyperOS auto-start switch directly (root), no UI hopping.
++                scope.launch {
++                    val target = status.autoStart != KeepAliveHelper.AUTOSTART_ALLOWED
++                    val ok = withContext(Dispatchers.IO) {
++                        KeepAliveHelper.setAutoStart(context, target)
++                    }
++                    if (ok) {
++                        Toast.makeText(
++                            context,
++                            if (target) "已开启自启动" else "已关闭自启动",
++                            Toast.LENGTH_SHORT,
++                        ).show()
++                    } else {
++                        KeepAliveHelper.openAutoStartSettings(context)
++                        Toast.makeText(
++                            context,
++                            "未能直接写入自启动状态，已在安全中心打开开关页",
++                            Toast.LENGTH_LONG,
++                        ).show()
++                    }
++                    tick++
++                }
++            }
+             else -> {
+                 KeepAliveHelper.openAutoStartSettings(context)
+                 Toast.makeText(context, "请在系统设置中开启自启动与后台无限制", Toast.LENGTH_LONG).show()
+@@ -233,6 +267,18 @@ private fun formatStatusSummary(status: SunstoneUiStatus): String {
+         "熔断计数: ${status.attemptCount}/${ExploitRunner.MAX_ATTEMPTS} · 状态: $bootState",
+         "保活权限: 电池白名单 $bat · 常驻通知 $ntf",
+     )
++    if (status.hyperOs) {
++        val auto = when (status.autoStart) {
++            KeepAliveHelper.AUTOSTART_ALLOWED -> "✓"
++            KeepAliveHelper.AUTOSTART_DENIED -> "✗"
++            else -> "?"
++        }
++        lines += "澎湃自启动: $auto" + when (status.autoStart) {
++            KeepAliveHelper.AUTOSTART_ALLOWED -> "（已允许开机自启）"
++            KeepAliveHelper.AUTOSTART_DENIED -> "（已被安全中心禁止，开机会被拦截）"
++            else -> "（需要 root 才能读取）"
++        }
++    }
+     if (status.breakerTripped && status.breakerReason.isNotEmpty()) {
+         lines += status.breakerReason
+     }
+@@ -245,6 +291,9 @@ private fun formatStatusSummary(status: SunstoneUiStatus): String {
+ private fun keepAliveButtonLabel(status: SunstoneUiStatus): String = when {
+     !status.notificationsEnabled -> "开启常驻通知保活权限"
+     !status.batteryWhitelisted -> "申请电池白名单（忽略优化）"
++    status.hyperOs && status.autoStart == KeepAliveHelper.AUTOSTART_ALLOWED ->
++        "关闭澎湃自启动（调试用）"
++    status.hyperOs -> "一键开启澎湃自启动"
+     else -> "设置自启动与后台无限制"
+ }
+ 

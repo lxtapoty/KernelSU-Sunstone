@@ -387,6 +387,16 @@ jobs:
               || { echo "::error::SunstoneCard.kt is missing '${probe}'"; exit 1; }
           done
 
+          # v1.2: HyperOS auto-start detection & one-tap toggle live in
+          # KeepAliveHelper and must be surfaced by the status card.
+          KEEP_ALIVE="KernelSU/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java"
+          for probe in 'com.lbe.security.miui.permmgr/active' 'queryAutoStart' 'setAutoStart'; do
+            grep -qF "${probe}" "${KEEP_ALIVE}" \
+              || { echo "::error::KeepAliveHelper.java is missing '${probe}'"; exit 1; }
+          done
+          grep -qF 'KeepAliveHelper.setAutoStart' "${SUNSTONE_CARD}" \
+            || { echo "::error::SunstoneCard.kt does not call KeepAliveHelper.setAutoStart"; exit 1; }
+
           # Verify ksu_boot.sh syntax & LF line endings
           ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
           sh -n KernelSU/manager/app/src/main/assets/ksu_boot.sh
