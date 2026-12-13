@@ -1,0 +1,40 @@
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index 0d62848..a078024 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -277,13 +277,16 @@ public final class DfService extends Service {
+                             continue;
+                         }
+                         // A watchdog process that was started before the module
+-                        // finished loading can be denied exec("su") with EACCES for
+-                        // the rest of its life, even though the kernel is up and
+-                        // crowning succeeded. Re-forking the app once per boot fixes
+-                        // it (verified on device), so do that before giving up.
+-                        if (!ExploitRunner.isBootHandoffActive(this) && markSelfRestart()) {
+-                            selfRestart("su unavailable after boot handoff"
+-                                    + (DfShell.lastError() == null ? "" : ": " + DfShell.lastError()));
++                        // finished loading is denied exec("su") with EACCES for the
++                        // rest of its life, even though the kernel is up and crowning
++                        // succeeded (the sucompat hook rejects it). Re-forking the app
++                        // once per boot fixes it (verified on device). Only act on
++                        // error=13: before the module is loaded the exec fails with
++                        // ENOENT instead, and a restart then would be wasted.
++                        String execError = DfShell.lastError();
++                        boolean suDenied = execError != null && execError.contains("error=13");
++                        if (suDenied && !ExploitRunner.isBootHandoffActive(this) && markSelfRestart()) {
++                            selfRestart("su denied for this process: " + execError);
+                             return;
+                         }
+                         DfLog.w(COMP, "KernelSU offline, attempting recovery");
+@@ -388,6 +391,11 @@ public final class DfService extends Service {
+ 
+     private void onRootReady() {
+         String summary = DfShell.ksuSummary();
++        if (summary.startsWith("在线")) {
++            // Success is success: clear any strike ksu_boot.sh left behind when
++            // its survival check was cut short, so the next boot starts clean.
++            ExploitRunner.resetBreaker(this);
++        }
+         DfLog.event(COMP, "root-ready", summary);
+         DfLog.syncBootLog(this, ExploitRunner.bootLogFile(this));
+         refreshNotification(this, "KernelSU " + summary);
