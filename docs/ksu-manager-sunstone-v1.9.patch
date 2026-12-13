@@ -1,0 +1,131 @@
+diff --git a/manager/app/src/main/assets/ksu_boot.sh b/manager/app/src/main/assets/ksu_boot.sh
+index d616b42..46d85e2 100644
+--- a/manager/app/src/main/assets/ksu_boot.sh
++++ b/manager/app/src/main/assets/ksu_boot.sh
+@@ -19,6 +19,7 @@ APP_PKG=$(basename "$(dirname "$APP_FILES")" 2>/dev/null)
+ 
+ LOG="$APP_FILES/.ksuboot.log"
+ ATTEMPT_FILE="$APP_FILES/.ksu_attempt"
++LOADED_FILE="$APP_FILES/.ksu_loaded"
+ NOW_FLAG="$APP_FILES/.ksu_now"
+ LOCK_DIR="$APP_FILES/.ksu_boot.lock"
+ DISABLE_FLAG="/data/local/tmp/.disable_ksu"
+@@ -147,6 +148,20 @@ write_attempt() {
+     sync
+ }
+ 
++# Records a successful load for the current boot. The app cannot exec su until
++# it re-forks after the module is up, so this marker is the only reliable way
++# for it to tell "module is loaded, this process is stale" from "no root yet".
++write_loaded() {
++    _tmp="$APP_FILES/.ksu_loaded.sh.tmp.$$"
++    printf '%s\n' "$BOOT_ID" > "$_tmp" 2>/dev/null
++    [ -n "$APPU" ] && chown "$APPU:$APPU" "$_tmp" 2>/dev/null
++    chmod 644 "$_tmp" 2>/dev/null
++    mv -f "$_tmp" "$LOADED_FILE" 2>/dev/null
++    [ -n "$APPU" ] && chown "$APPU:$APPU" "$LOADED_FILE" 2>/dev/null
++    chmod 644 "$LOADED_FILE" 2>/dev/null
++    sync
++}
++
+ read_attempt() {
+     _v=$(head -n 1 "$ATTEMPT_FILE" 2>/dev/null | tr -cd '0-9')
+     [ -n "$_v" ] || _v=0
+@@ -392,6 +407,7 @@ done
+ SURVIVED=1
+ if is_ksu_online; then
+     write_attempt 0
++    write_loaded
+     log_msg "survival check passed and KSU online; .ksu_attempt reset to 0"
+ else
+     SURVIVED=0
+diff --git a/manager/app/src/main/java/com/ghost/df/DfService.java b/manager/app/src/main/java/com/ghost/df/DfService.java
+index a078024..a5e998d 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfService.java
++++ b/manager/app/src/main/java/com/ghost/df/DfService.java
+@@ -277,16 +277,18 @@ public final class DfService extends Service {
+                             continue;
+                         }
+                         // A watchdog process that was started before the module
+-                        // finished loading is denied exec("su") with EACCES for the
+-                        // rest of its life, even though the kernel is up and crowning
+-                        // succeeded (the sucompat hook rejects it). Re-forking the app
+-                        // once per boot fixes it (verified on device). Only act on
+-                        // error=13: before the module is loaded the exec fails with
+-                        // ENOENT instead, and a restart then would be wasted.
+-                        String execError = DfShell.lastError();
+-                        boolean suDenied = execError != null && execError.contains("error=13");
+-                        if (suDenied && !ExploitRunner.isBootHandoffActive(this) && markSelfRestart()) {
+-                            selfRestart("su denied for this process: " + execError);
++                        // finished loading is denied exec("su") for the rest of its
++                        // life, even though the kernel is up and crowning succeeded
++                        // (sucompat rejects it). Re-forking the app once per boot
++                        // fixes it (verified on device). Gate on ksu_boot.sh's
++                        // per-boot marker: the exec error alone cannot distinguish
++                        // "module loaded, stale process" from "no module yet".
++                        if (ExploitRunner.isKsuLoadedThisBoot(this)
++                                && !ExploitRunner.isBootHandoffActive(this)
++                                && markSelfRestart()) {
++                            String execError = DfShell.lastError();
++                            selfRestart("module loaded but su unavailable for this process"
++                                    + (execError == null ? "" : ": " + execError));
+                             return;
+                         }
+                         DfLog.w(COMP, "KernelSU offline, attempting recovery");
+diff --git a/manager/app/src/main/java/com/ghost/df/ExploitRunner.java b/manager/app/src/main/java/com/ghost/df/ExploitRunner.java
+index c0b9bb1..e006b35 100644
+--- a/manager/app/src/main/java/com/ghost/df/ExploitRunner.java
++++ b/manager/app/src/main/java/com/ghost/df/ExploitRunner.java
+@@ -37,6 +37,7 @@ public final class ExploitRunner {
+     static final String KSU_BOOT_ASSET = "ksu_boot.sh";
+     static final String KSU_KO_ASSET = "kernelsu.ko";
+     static final String ATTEMPT_FILE_NAME = ".ksu_attempt";
++    static final String LOADED_FILE_NAME = ".ksu_loaded";
+     static final String NOW_FLAG_NAME = ".ksu_now";
+     static final String BOOT_LOCK_DIR_NAME = ".ksu_boot.lock";
+     static final String BOOT_LOG_NAME = ".ksuboot.log";
+@@ -121,6 +122,24 @@ public final class ExploitRunner {
+         return new File(DISABLE_FLAG_PATH).exists();
+     }
+ 
++    /**
++     * True when ksu_boot.sh reported a successful load during this boot.
++     *
++     * <p>The marker holds the boot_id, so a stale file from a previous boot is
++     * ignored. This is the only dependable signal: a process that was forked
++     * before the module loaded is denied exec("su") for its whole life, and the
++     * exec error alone cannot tell that apart from "no module at all".
++     */
++    public static boolean isKsuLoadedThisBoot(Context context) {
++        File f = new File(context.getFilesDir(), LOADED_FILE_NAME);
++        if (!f.exists()) {
++            return false;
++        }
++        String text = DfLog.readText(f, 128);
++        String cur = currentBootId();
++        return text != null && !cur.isEmpty() && cur.equals(text.trim());
++    }
++
+     public static boolean isBreakerTripped(Context context) {
+         return breakerReason(context) != null;
+     }
+@@ -419,13 +438,13 @@ public final class ExploitRunner {
+                     + context.getApplicationInfo().nativeLibraryDir + "/libdfroot.so");
+             return false;
+         }
+-        String suError = DfShell.lastError();
+-        if (suError != null && suError.contains("error=13")) {
+-            // The module is up but this process is not allowed to exec su
+-            // (sucompat rejects processes forked before the module loaded).
++        if (isKsuLoadedThisBoot(context)) {
++            // The module is already up this boot, yet this process cannot use
++            // su (sucompat rejects processes forked before the module loaded).
+             // Running the exploit again cannot help; a process restart does.
+-            log.log("exec(su) denied for this process; skipping bootstrap "
+-                    + "(watchdog will restart): " + suError);
++            log.log("module already loaded this boot but su is unavailable; "
++                    + "skipping bootstrap (process restart required)"
++                    + (DfShell.lastError() == null ? "" : ": " + DfShell.lastError()));
+             return false;
+         }
+ 
