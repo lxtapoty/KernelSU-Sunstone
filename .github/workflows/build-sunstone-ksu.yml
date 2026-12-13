@@ -957,13 +957,22 @@ jobs:
 
           mkdir -p dist
           OUT="dist/KernelSU_${KSU_VERSION}_sunstone_${RELEASE_VERSION}-debug.apk"
+          # The kernel's is_manager_apk() reads the *v2* signature block, so the
+          # debug APK must carry one even though minSdk 33 would let apksigner
+          # emit v3 only.
           "${APKSIGNER}" sign \
             --ks "${KEYSTORE_PATH}" \
             --ks-key-alias "${KEY_ALIAS_VAL}" \
             --ks-pass "pass:${KEYSTORE_PASSWORD_VAL}" \
             --key-pass "pass:${KEY_PASSWORD_VAL}" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --out "${OUT}" "${BUILT}"
-          "${APKSIGNER}" verify --verbose "${OUT}"
+          VERIFY="$("${APKSIGNER}" verify --verbose "${OUT}")"
+          echo "${VERIFY}"
+          echo "${VERIFY}" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" \
+            || { echo "::error::debug APK has no v2 signature (kernel cannot crown it)"; exit 1; }
 
           BADGING="$("${AAPT2}" dump badging "${OUT}")"
           echo "${BADGING}" | grep -E "^(package:|application-debuggable)" || true
@@ -974,11 +983,45 @@ jobs:
 
           # The kernel only crowns a manager whose signing cert matches the one
           # compiled into kernelsu_custom.ko, so the debug APK must reuse it.
-          CERT_HASH="$("${APKSIGNER}" verify --print-certs "${OUT}" \
-            | sed -nE "s/^Signer #1 certificate SHA-256 digest: ([0-9a-f]+)$/\1/p" | head -n1)"
-          echo "debug cert sha256: ${CERT_HASH} (expected ${KSU_EXPECTED_HASH})"
-          [ "${CERT_HASH}" = "${KSU_EXPECTED_HASH}" ] \
-            || { echo "::error::debug APK cert hash mismatch"; exit 1; }
+          # Parse the v2 block exactly like the release factory check does.
+          python3 - "${OUT}" "${KSU_EXPECTED_HASH}" << 'EOF' || exit 1
+          import hashlib, struct, sys
+          apk_path, exp_hash = sys.argv[1], sys.argv[2].lower()
+          data = open(apk_path, "rb").read()
+          eocd = data.rfind(b"PK\x05\x06")
+          if eocd == -1:
+              print("::error::EOCD not found"); sys.exit(1)
+          cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+          magic = cd_offset - 16
+          if data[magic:cd_offset] != b"APK Sig Block 42":
+              print("::error::APK Sig Block 42 missing"); sys.exit(1)
+          block_size = struct.unpack_from("<Q", data, magic - 8)[0]
+          pos, end = cd_offset - block_size, magic - 8
+          v2 = None
+          while pos < end:
+              pair_len = struct.unpack_from("<Q", data, pos)[0]
+              pair_id = struct.unpack_from("<I", data, pos + 8)[0]
+              if pair_id == 0x7109871A:
+                  v2 = data[pos + 12: pos + 8 + pair_len]
+                  break
+              pos += 8 + pair_len
+          if v2 is None:
+              print("::error::v2 signature block missing"); sys.exit(1)
+          def read_lp(buf, off):
+              ln = struct.unpack_from("<I", buf, off)[0]
+              return buf[off + 4: off + 4 + ln], off + 4 + ln
+          signers, _ = read_lp(v2, 0)
+          signer0, _ = read_lp(signers, 0)
+          signed, _ = read_lp(signer0, 0)
+          _, off = read_lp(signed, 0)
+          certs, _ = read_lp(signed, off)
+          cert0, _ = read_lp(certs, 0)
+          actual = hashlib.sha256(cert0).hexdigest()
+          print(f"debug v2 cert size=0x{len(cert0):04x} sha256={actual}")
+          if actual != exp_hash:
+              print("::error::debug APK v2 cert hash mismatch"); sys.exit(1)
+          print("[PASS] debug APK v2 cert matches kernelsu_custom.ko")
+          EOF
 
           (cd dist && sha256sum *.apk > SHA256SUMS-debug.txt && cat SHA256SUMS-debug.txt)
 
