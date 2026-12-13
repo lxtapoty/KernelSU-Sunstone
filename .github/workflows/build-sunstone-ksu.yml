@@ -85,6 +85,8 @@ jobs:
     name: Build 5.4 LKM & Android 13 Compatible Manager APK
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.value }}
 
     steps:
       - name: Checkout df-kernelsu-port
@@ -97,6 +99,7 @@ jobs:
       # v<ksu>-<n> tags and uses n+1, so the first build of a KernelSU release
       # is always -1.
       - name: Resolve release version
+        id: version
         run: |
           set -euo pipefail
           ksu="${KSU_RELEASE_TAG#v}"
@@ -117,6 +120,7 @@ jobs:
             *) ver="v${ver}" ;;
           esac
           echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "value=${ver}" >> "$GITHUB_OUTPUT"
           echo "KSU_VERSION=${ksu}" >> "$GITHUB_ENV"
           echo "release version: ${ver} (KernelSU ${ksu}, previous max suffix: ${max:-none})"
 
@@ -332,10 +336,12 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-31 \
             -DCMAKE_BUILD_TYPE=Release
-          "${CMAKE_BIN}" --build "${BUILD_DIR}" --target dfroot -j"$(nproc)"
+          "${CMAKE_BIN}" --build "${BUILD_DIR}" --target dfroot dfdoas -j"$(nproc)"
 
           SO="${BUILD_DIR}/libdfroot.so"
           test -f "${SO}" || { echo "::error::libdfroot.so not produced"; exit 1; }
+          DOAS="${BUILD_DIR}/libdfdoas.so"
+          test -f "${DOAS}" || { echo "::error::libdfdoas.so not produced"; exit 1; }
           SO_SIZE=$(stat -c %s "${SO}")
           echo "libdfroot.so: ${SO_SIZE} bytes"
           test "${SO_SIZE}" -ge 100000
@@ -359,6 +365,23 @@ jobs:
           mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
           cp -f "${SO}" KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
           chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
+
+          # Stage the shared binaries for the debug job (same workflow).
+          PREBUILT="${GITHUB_WORKSPACE}/prebuilt"
+          mkdir -p "${PREBUILT}"
+          cp -f "${SO}" "${PREBUILT}/libdfroot.so"
+          cp -f "${DOAS}" "${PREBUILT}/libdfdoas.so"
+          cp -f df-kernelsu-port/kernel-module/kernelsu_custom.ko "${PREBUILT}/kernelsu_custom.ko"
+          cp -f df-kernelsu-port/kernel-module/bootstrap_ksu.ko "${PREBUILT}/bootstrap_ksu.ko"
+          ls -l "${PREBUILT}"
+
+      - name: Upload shared binaries for the debug job
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunstone-prebuilt
+          path: prebuilt/*
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Integrate Sunstone patch, assets & official libksud.so into KernelSU Manager
         env:
@@ -405,6 +428,17 @@ jobs:
           done
           grep -qF 'ksud -V' KernelSU/manager/app/src/main/java/com/ghost/df/DfShell.java \
             || { echo "::error::DfShell.java does not probe ksud -V"; exit 1; }
+
+          # v2.3: boot timeline, structured exploit stages, debug root channel
+          # and the stale-mutex cleanup must all be present.
+          for probe in 'dfchan' 'timeline(' 'lastStage('; do
+            grep -qRF "${probe}" KernelSU/manager/app/src/main/java/com/ghost/df \
+              || { echo "::error::manager sources are missing '${probe}'"; exit 1; }
+          done
+          for probe in 'rm -f /dev/df23' '.dmesg.log' '.dfdoas_path'; do
+            grep -qF "${probe}" KernelSU/manager/app/src/main/assets/ksu_boot.sh \
+              || { echo "::error::ksu_boot.sh is missing '${probe}'"; exit 1; }
+          done
 
           # Verify ksu_boot.sh syntax & LF line endings
           ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
@@ -677,3 +711,277 @@ jobs:
             - `bootstrap_ksu_*.ko` — 交接模块（限时放宽 SELinux，`rmmod` 或超时后自动恢复）
             - `kernelsu_custom_*.ko` — 自定义签名模块
             - `SHA256SUMS.txt` — 校验和
+
+# ---------------------------------------------------------------------------
+  # Debug build: same manager patches, but android:debuggable=true so the
+  # device can be inspected with `adb shell run-as me.weishu.kernelsu` even
+  # when it has no root. It also ships the dfdoas root channel, which
+  # ksu_boot.sh starts only when the debuggable build asks for it (release
+  # builds never write the request file).
+  #
+  # It reuses kernelsu_custom.ko / libdfroot.so from the release job, so it
+  # only pays for the Gradle assemble instead of the whole kernel build.
+  # ---------------------------------------------------------------------------
+  debug:
+    name: Build debuggable Manager APK (run-as + root channel)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+
+    steps:
+      - name: Checkout df-kernelsu-port
+        uses: actions/checkout@v4
+        with:
+          path: df-kernelsu-port
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compute Android SDK cache slug
+        run: |
+          slug="$(printf '%s' "${ANDROID_PLATFORM}-${ANDROID_BUILD_TOOLS}-${ANDROID_NDK}-${ANDROID_CMAKE}" \
+            | tr -c 'A-Za-z0-9._-' '-')"
+          echo "SDK_CACHE_SLUG=${slug}" >> "$GITHUB_ENV"
+
+      - name: Cache Android SDK & NDK toolchain
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/android-sdk
+          key: android-sdk-${{ runner.os }}-${{ env.SDK_CACHE_SLUG }}
+
+      - name: Install Android SDK, Build-Tools, NDK & CMake
+        run: |
+          set -euo pipefail
+          SDK_ROOT="$HOME/android-sdk"
+          BT_VER="${ANDROID_BUILD_TOOLS#build-tools;}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            rm -rf /tmp/cmdline-unpack "$SDK_ROOT/cmdline-tools/latest"
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-unpack
+            mv /tmp/cmdline-unpack/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-unpack
+          fi
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          if [ "${{ steps.cache-sdk.outputs.cache-hit }}" != "true" ] || [ ! -x "$SDK_ROOT/build-tools/${BT_VER}/apksigner" ]; then
+            yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            sdkmanager --sdk_root="$SDK_ROOT" --install \
+              "${ANDROID_PLATFORM}" \
+              "${ANDROID_BUILD_TOOLS}" \
+              "${ANDROID_NDK}" \
+              "${ANDROID_CMAKE}"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/build-tools/${BT_VER}" >> "$GITHUB_PATH"
+
+      - name: Prepare signing keystore & extract V2 certificate macros
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SIGN_DIR="${RUNNER_TEMP}/ksu-signing"
+          mkdir -p "$SIGN_DIR"
+          chmod 700 "$SIGN_DIR"
+          KEYSTORE_PATH="$SIGN_DIR/ksu-custom.jks"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD secret is required when KEYSTORE_BASE64 is set}"
+            K_ALIAS="${KEY_ALIAS:-ksu}"
+            K_PASS="${KEY_PASSWORD:-$KS_PASS}"
+          else
+            echo "::error::KEYSTORE_BASE64 secret is required: the debug APK must carry the same signature as the module."
+            exit 1
+          fi
+
+          echo "::add-mask::$KS_PASS"
+          echo "::add-mask::$K_PASS"
+
+          keytool -exportcert -keystore "$KEYSTORE_PATH" -alias "$K_ALIAS" \
+            -storepass "$KS_PASS" -file "$SIGN_DIR/ksu-custom.der"
+
+          python3 - "$SIGN_DIR/ksu-custom.der" >> "$GITHUB_ENV" << 'EOF'
+          import hashlib, sys
+          data = open(sys.argv[1], "rb").read()
+          print(f"KSU_EXPECTED_SIZE=0x{len(data):04x}")
+          print(f"KSU_EXPECTED_HASH={hashlib.sha256(data).hexdigest()}")
+          EOF
+
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_PASSWORD_VAL=$KS_PASS"
+            echo "KEY_ALIAS_VAL=$K_ALIAS"
+            echo "KEY_PASSWORD_VAL=$K_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Download shared binaries from the release job
+        uses: actions/download-artifact@v4
+        with:
+          name: sunstone-prebuilt
+          path: prebuilt
+
+      - name: Prepare KernelSU manager (patches, prebuilt binaries, libksud)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/tiann/KernelSU.git KernelSU
+          git -C KernelSU checkout "${KSU_REF}"
+          git -C KernelSU log -n 1 --oneline
+
+          shopt -s nullglob
+          PATCHES=("${GITHUB_WORKSPACE}"/df-kernelsu-port/docs/ksu-manager-sunstone-*.patch)
+          if [ ${#PATCHES[@]} -eq 0 ]; then
+            echo "::error::no ksu-manager-sunstone-*.patch found"
+            exit 1
+          fi
+          for PATCH_FILE in "${PATCHES[@]}"; do
+            echo "applying $(basename "${PATCH_FILE}")"
+            git -C KernelSU apply --check "${PATCH_FILE}"
+            git -C KernelSU apply "${PATCH_FILE}"
+          done
+          sh -n KernelSU/manager/app/src/main/assets/ksu_boot.sh
+          ! grep -q $'\r' KernelSU/manager/app/src/main/assets/ksu_boot.sh
+
+          cp -f prebuilt/kernelsu_custom.ko KernelSU/manager/app/src/main/assets/kernelsu.ko
+          mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
+          cp -f prebuilt/libdfroot.so KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
+          cp -f prebuilt/libdfdoas.so KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfdoas.so
+          chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/*.so
+
+          APK_URL=$(python3 - "${KSU_RELEASE_TAG}" << 'PYEOF'
+          import json, os, re, sys, urllib.request
+          tag = sys.argv[1]
+          api_url = f"https://api.github.com/repos/tiann/KernelSU/releases/tags/{tag}"
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "sunstone-ksu-ci"}
+          tok = os.environ.get("GH_TOKEN", "")
+          if tok:
+              headers["Authorization"] = f"Bearer {tok}"
+          try:
+              req = urllib.request.Request(api_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+              for a in rel.get("assets", []):
+                  name = a.get("name", "")
+                  if name.endswith(".apk") and "KernelSU" in name:
+                      print(a["browser_download_url"])
+                      sys.exit(0)
+          except Exception:
+              pass
+          html_url = f"https://github.com/tiann/KernelSU/releases/expanded_assets/{tag}"
+          with urllib.request.urlopen(html_url, timeout=30) as resp:
+              html = resp.read().decode("utf-8", errors="ignore")
+          m = re.search(rf'/tiann/KernelSU/releases/download/{re.escape(tag)}/KernelSU_{re.escape(tag)}[^"]+\.apk', html)
+          if m:
+              print("https://github.com" + m.group(0))
+          PYEOF
+          )
+          if [ -z "${APK_URL}" ]; then
+            echo "::error::Failed to locate official APK for ${KSU_RELEASE_TAG}"
+            exit 1
+          fi
+          curl -fsSL -o "${RUNNER_TEMP}/ksu_official.apk" "${APK_URL}"
+          unzip -o -j "${RUNNER_TEMP}/ksu_official.apk" "lib/arm64-v8a/libksud.so" \
+            -d KernelSU/manager/app/src/main/jniLibs/arm64-v8a/
+          test -s KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+
+          printf 'sdk.dir=%s\n' "${ANDROID_HOME}" > KernelSU/manager/local.properties
+
+      - name: Assemble debug APK
+        working-directory: KernelSU/manager
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          for attempt in 1 2 3; do
+            echo "::group::gradle assembleDebug (attempt ${attempt}/3)"
+            if ./gradlew :app:assembleDebug --no-daemon \
+              -PANDROID_MIN_SDK="${ANDROID_MIN_SDK}" \
+              -PANDROID_TARGET_SDK="${ANDROID_TARGET_SDK}" \
+              -PKEYSTORE_FILE="${KEYSTORE_PATH}" \
+              -PKEYSTORE_PASSWORD="${KEYSTORE_PASSWORD_VAL}" \
+              -PKEY_ALIAS="${KEY_ALIAS_VAL}" \
+              -PKEY_PASSWORD="${KEY_PASSWORD_VAL}" \
+              -PMANAGER_VERSION_NAME="${RELEASE_VERSION}-debug" \
+              -Dorg.gradle.internal.http.connectionTimeout=120000 \
+              -Dorg.gradle.internal.http.socketTimeout=120000; then
+              echo "::endgroup::"
+              break
+            fi
+            echo "::endgroup::"
+            if [ "${attempt}" -eq 3 ]; then
+              echo "::error::gradle assembleDebug failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in 30s"
+            sleep 30
+          done
+
+      - name: Sign & verify debug APK
+        run: |
+          set -euo pipefail
+          KSU_VERSION="${KSU_RELEASE_TAG#v}"
+          BT_VER="${ANDROID_BUILD_TOOLS#build-tools;}"
+          APKSIGNER="${ANDROID_HOME}/build-tools/${BT_VER}/apksigner"
+          AAPT2="${ANDROID_HOME}/build-tools/${BT_VER}/aapt2"
+          test -x "${APKSIGNER}" || { echo "::error::apksigner not found"; exit 1; }
+
+          BUILT=$(ls -1t KernelSU/manager/app/build/outputs/apk/debug/*.apk | awk 'NR==1')
+          test -n "${BUILT}" || { echo "::error::debug APK not produced"; exit 1; }
+
+          mkdir -p dist
+          OUT="dist/KernelSU_${KSU_VERSION}_sunstone_${RELEASE_VERSION}-debug.apk"
+          "${APKSIGNER}" sign \
+            --ks "${KEYSTORE_PATH}" \
+            --ks-key-alias "${KEY_ALIAS_VAL}" \
+            --ks-pass "pass:${KEYSTORE_PASSWORD_VAL}" \
+            --key-pass "pass:${KEY_PASSWORD_VAL}" \
+            --out "${OUT}" "${BUILT}"
+          "${APKSIGNER}" verify --verbose "${OUT}"
+
+          BADGING="$("${AAPT2}" dump badging "${OUT}")"
+          echo "${BADGING}" | grep -E "^(package:|application-debuggable)" || true
+          echo "${BADGING}" | grep -q "application-debuggable" \
+            || { echo "::error::debug APK is not debuggable"; exit 1; }
+          echo "${BADGING}" | grep -q "package: name='${KSU_PACKAGE_NAME}'" \
+            || { echo "::error::debug APK package name is not ${KSU_PACKAGE_NAME}"; exit 1; }
+
+          # The kernel only crowns a manager whose signing cert matches the one
+          # compiled into kernelsu_custom.ko, so the debug APK must reuse it.
+          CERT_HASH="$("${APKSIGNER}" verify --print-certs "${OUT}" \
+            | sed -nE "s/^Signer #1 certificate SHA-256 digest: ([0-9a-f]+)$/\1/p" | head -n1)"
+          echo "debug cert sha256: ${CERT_HASH} (expected ${KSU_EXPECTED_HASH})"
+          [ "${CERT_HASH}" = "${KSU_EXPECTED_HASH}" ] \
+            || { echo "::error::debug APK cert hash mismatch"; exit 1; }
+
+          (cd dist && sha256sum *.apk > SHA256SUMS-debug.txt && cat SHA256SUMS-debug.txt)
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunstone-debug-${{ env.RELEASE_VERSION }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach debug APK to the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "${RELEASE_VERSION}" dist/* --clobber -R "${GITHUB_REPOSITORY}"
