@@ -1,0 +1,43 @@
+diff --git a/manager/app/src/main/java/com/ghost/df/DfShell.java b/manager/app/src/main/java/com/ghost/df/DfShell.java
+index 1776c67..a13ef98 100644
+--- a/manager/app/src/main/java/com/ghost/df/DfShell.java
++++ b/manager/app/src/main/java/com/ghost/df/DfShell.java
+@@ -43,7 +43,28 @@ public final class DfShell {
+     /**
+      * Lightweight KernelSU online probe for the watchdog and UI.
+      */
++    /**
++     * True when KernelSU's own kernel module is loaded.
++     *
++     * <p>On a debug build the dfdoas channel can hand out uid 0 while only the
++     * bootstrap module is up (ksu_boot.sh still waits out its escape window),
++     * so "root works" must not be mistaken for "KernelSU is installed".
++     */
++    public static boolean isKsuModuleLoaded() {
++        try {
++            if (new File("/sys/module/kernelsu").exists()) {
++                return true;
++            }
++        } catch (Throwable ignored) {
++        }
++        String out = exec("test -d /sys/module/kernelsu && echo __ksu_yes", 5000);
++        return out != null && out.contains("__ksu_yes");
++    }
++
+     public static boolean isKsuOnline() {
++        if (!isKsuModuleLoaded()) {
++            return false;
++        }
+         if (queryKsudVersion() != null) {
+             return true;
+         }
+@@ -58,6 +79,9 @@ public final class DfShell {
+ 
+     /** Human-readable KernelSU status summary for notifications and UI. */
+     public static String ksuSummary() {
++        if (!isKsuModuleLoaded()) {
++            return "未就绪";
++        }
+         String ver = queryKsudVersion();
+         if (ver != null) {
+             return "在线 (" + ver + ")";
