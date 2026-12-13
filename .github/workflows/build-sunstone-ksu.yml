@@ -362,6 +362,41 @@ jobs:
           test "${LEGACY_HITS}" -eq 0 \
             || { echo "::error::libdfroot.so still carries the legacy TCP/FIFO payload"; exit 1; }
 
+          # The shellcode is copied into a fixed PatchRestore buffer at runtime;
+          # growing it past that silently breaks every boot ("shellcode too
+          # large to save"). Read libcxx_len out of the ELF and fail the build.
+          python3 - "${SO}" << 'PYEOF'
+          import struct, subprocess, sys
+          so = sys.argv[1]
+          syms = subprocess.run(["readelf", "-sW", so], capture_output=True, text=True).stdout
+          addr = None
+          for line in syms.splitlines():
+              parts = line.split()
+              if len(parts) >= 8 and parts[-1] == "libcxx_len":
+                  addr = int(parts[1], 16)
+          if addr is None:
+              print("::error::libcxx_len symbol missing from libdfroot.so")
+              sys.exit(1)
+          phdrs = subprocess.run(["readelf", "-lW", so], capture_output=True, text=True).stdout
+          off = None
+          for line in phdrs.splitlines():
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  foff, vaddr, filesz = int(parts[1], 16), int(parts[2], 16), int(parts[4], 16)
+                  if vaddr <= addr < vaddr + filesz:
+                      off = foff + (addr - vaddr)
+          if off is None:
+              print("::error::could not map libcxx_len to a file offset")
+              sys.exit(1)
+          with open(so, "rb") as f:
+              f.seek(off)
+              length = struct.unpack("<I", f.read(4))[0]
+          print(f"shellcode length: {length} bytes (buffer 4096)")
+          if length > 4096:
+              print("::error::shellcode exceeds PatchRestore.shell_orig (4096)")
+              sys.exit(1)
+          PYEOF
+
           mkdir -p KernelSU/manager/app/src/main/jniLibs/arm64-v8a
           cp -f "${SO}" KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
           chmod 644 KernelSU/manager/app/src/main/jniLibs/arm64-v8a/libdfroot.so
