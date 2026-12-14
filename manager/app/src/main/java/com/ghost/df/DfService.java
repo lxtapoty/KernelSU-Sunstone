@@ -619,6 +619,67 @@ public final class DfService extends Service {
         } catch (Throwable t) {
             DfLog.w(COMP, "keepalive auto-start hook failed: " + t);
         }
+        try {
+            applyModuleStagesOnce();
+        } catch (Throwable t) {
+            DfLog.w(COMP, "module stage hook failed: " + t);
+        }
+    }
+
+    /**
+     * Apply the KernelSU module stages (late-load: metamodule image + OverlayFS
+     * mounts, post-mount, service, boot-completed) once per boot from this
+     * process, which runs in the ksu domain.
+     *
+     * <p>The init-domain handoff cannot loop-mount the metamodule image:
+     * SELinux denies init the loop_device ioctl and the KernelSU driver
+     * refuses to grant init a root shell, while the same official ksud
+     * command works from a ksu-domain shell. Guarded by a per-boot flag file
+     * because late-load restarts the manager - the restarted instance must
+     * not trigger it again.
+     */
+    private void applyModuleStagesOnce() {
+        String bootId = DfShell.exec("cat /proc/sys/kernel/random/boot_id 2>/dev/null", 4000);
+        bootId = bootId == null ? "" : bootId.trim().replaceAll("[^0-9a-zA-Z-]", "");
+        if (bootId.isEmpty()) {
+            return;
+        }
+        File flag = new File(getFilesDir(), ".lateload_" + bootId);
+        if (flag.exists()) {
+            return;
+        }
+        // Stale flags from previous boots are useless now; keep the dir tidy.
+        File[] old = getFilesDir().listFiles((dir, name) -> name.startsWith(".lateload_"));
+        if (old != null) {
+            for (File f : old) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+        String mounted = DfShell.exec(
+                "grep -q 'meta-overlayfs/mnt' /proc/1/mounts && echo __df_mounted", 8000);
+        if (mounted != null && mounted.contains("__df_mounted")) {
+            try {
+                //noinspection ResultOfMethodCallIgnored
+                flag.createNewFile();
+            } catch (Throwable ignored) {
+            }
+            DfLog.i(COMP, "module stages already applied this boot");
+            return;
+        }
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            flag.createNewFile();
+        } catch (Throwable ignored) {
+        }
+        DfLog.i(COMP, "applying module stages via ksud late-load (ksu domain)");
+        String out = DfShell.exec("/data/adb/ksud late-load --package-name " + getPackageName()
+                + " 2>&1; echo __df_lateload_rc=$?", 60000);
+        out = out == null ? "" : out.trim();
+        if (out.length() > 400) {
+            out = out.substring(out.length() - 400);
+        }
+        DfLog.i(COMP, "late-load result: " + out);
     }
 
     private void recoverOnce() {
