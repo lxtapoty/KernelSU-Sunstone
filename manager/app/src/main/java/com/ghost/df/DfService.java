@@ -704,8 +704,10 @@ public final class DfService extends Service {
         try {
             String out = DfShell.exec(
                     "/data/adb/ksud sepolicy patch 'allow init zygote unix_stream_socket accept'"
-                            + " 2>&1; /data/adb/ksud feature set sulog 0 2>&1"
-                            + "; /data/adb/ksud feature save 2>&1", 30000);
+                            // stdin is the script feed for exec(); without </dev/null the
+                            // ksud child can swallow the remaining script lines.
+                            + " </dev/null 2>&1; /data/adb/ksud feature set sulog 0 </dev/null 2>&1"
+                            + "; /data/adb/ksud feature save </dev/null 2>&1", 30000);
             out = out == null ? "" : out.trim();
             if (out.length() > 300) {
                 out = out.substring(out.length() - 300);
