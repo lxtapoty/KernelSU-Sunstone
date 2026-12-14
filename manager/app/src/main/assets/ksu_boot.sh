@@ -421,20 +421,42 @@ fi
 
 # --- Trigger KernelSU boot stages in order ---
 touch_lock_heartbeat
-log_msg "running: $KSUD post-fs-data"
-"$KSUD" post-fs-data >> "$LOG" 2>&1 || log_msg "warn: ksud post-fs-data rc=$?"
+# KernelSU stages must run in the ksu domain, exactly like a normal boot
+# (init execs ksud with seclabel u:r:ksu:s0). This handoff shell runs in
+# init domain, where SELinux denies the metamodule loop mount
+# ("mount: permission denied (are you root?)", avc init loop_device:blk_file
+# ioctl). Verified on device: the same official commands from a su shell
+# mount the image and apply overlays into init's mount namespace (visible to
+# apps). /system/bin/su is KernelSU's own su; fall back to a direct call if
+# it is unavailable so a failed su never regresses the boot.
+run_stage() {
+    desc="$1"; shift
+    if [ -x /system/bin/su ]; then
+        su_cmd="/system/bin/su"
+        if [ -x /system/bin/timeout ]; then
+            su_cmd="/system/bin/timeout 90 /system/bin/su"
+        fi
+        log_msg "running via su: $desc"
+        $su_cmd -c "$*" >> "$LOG" 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        fi
+        log_msg "warn: su stage rc=$rc; retrying direct: $desc"
+    fi
+    log_msg "running: $desc"
+    "$@" >> "$LOG" 2>&1
+}
+run_stage "$KSUD post-fs-data" "$KSUD" post-fs-data || log_msg "warn: ksud post-fs-data rc=$?"
 
 # Official late-load stages (metamount + post-mount + service +
-# boot-completed) in ksud's own context. Verified on device: with the
-# custom-signed ko already loaded above, `ksud late-load` skips its
-# embedded-ko load and runs the mount/stage pipeline properly
-# (metamodule image mounts, overlays apply, manager restarts itself) -
-# unlike the manual post-fs-data-only invocation, whose script context
-# cannot loop-mount the metamodule image. post-fs-data.sh compat is
-# kept by the explicit post-fs-data call above; service/boot-completed
-# stages run inside late-load, so the old manual calls are gone.
-log_msg "running: $KSUD late-load"
-"$KSUD" late-load --package-name "$APP_PKG" >> "$LOG" 2>&1 || log_msg "warn: ksud late-load rc=$?"
+# boot-completed). With the custom-signed ko already loaded above,
+# `ksud late-load` skips its embedded-ko load and runs the mount/stage
+# pipeline (metamodule image mounts, overlays apply, manager restarts
+# itself). post-fs-data.sh compat is kept by the explicit post-fs-data call
+# above; service/boot-completed stages run inside late-load, so the old
+# manual calls are gone. See the domain note above for the su wrapper.
+run_stage "$KSUD late-load --package-name $APP_PKG" "$KSUD" late-load --package-name "$APP_PKG" || log_msg "warn: ksud late-load rc=$?"
 
 # --- Keep-alive hardening (best effort, never fails the boot) ---
 # Doze whitelist + background appops keep HyperOS from freezing the watchdog,
