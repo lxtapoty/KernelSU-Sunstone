@@ -665,6 +665,7 @@ public final class DfService extends Service {
             } catch (Throwable ignored) {
             }
             DfLog.i(COMP, "module stages already applied this boot");
+            applyLateLoadFixups();
             return;
         }
         try {
@@ -680,6 +681,39 @@ public final class DfService extends Service {
             out = out.substring(out.length() - 400);
         }
         DfLog.i(COMP, "late-load result: " + out);
+        applyLateLoadFixups();
+    }
+
+    /**
+     * Post-late-load fixups for daemons that end up in the init domain in
+     * late-load mode (verified on device with NyaZygisk):
+     *
+     * <ul>
+     *   <li>The Zygisk daemon runs as u:r:init:s0 and SELinux denies its
+     *       accept() on the companion socket (zygote peer), making it spin at
+     *       ~100% CPU logging {@code Permission denied}. Granting
+     *       {@code allow init zygote unix_stream_socket accept} stops it
+     *       immediately. (The module's own sepolicy.rule lacks this rule
+     *       because on a normal boot the daemon runs in the ksu domain.)</li>
+     *   <li>sulogd likewise cannot write its log from init domain and retries
+     *       every 3s forever; the feature is only an audit log, so disable
+     *       and save it (it otherwise reverts on reboot).</li>
+     * </ul>
+     */
+    private void applyLateLoadFixups() {
+        try {
+            String out = DfShell.exec(
+                    "/data/adb/ksud sepolicy patch 'allow init zygote unix_stream_socket accept'"
+                            + " 2>&1; /data/adb/ksud feature set sulog 0 2>&1"
+                            + "; /data/adb/ksud feature save 2>&1", 30000);
+            out = out == null ? "" : out.trim();
+            if (out.length() > 300) {
+                out = out.substring(out.length() - 300);
+            }
+            DfLog.i(COMP, "late-load fixups: " + out);
+        } catch (Throwable t) {
+            DfLog.w(COMP, "late-load fixups failed: " + t);
+        }
     }
 
     private void recoverOnce() {
