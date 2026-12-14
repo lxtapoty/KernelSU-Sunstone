@@ -624,6 +624,17 @@ public final class DfService extends Service {
         } catch (Throwable t) {
             DfLog.w(COMP, "module stage hook failed: " + t);
         }
+        try {
+            // Independent of the late-load flag above: ksud late-load
+            // force-stops this process mid-sequence (it restarts the
+            // manager at the end of its stages), which kills any thread
+            // started from applyModuleStagesOnce before it can act. The
+            // restarted process lands here again and retries; the
+            // sequence's own per-boot flag keeps it to once per boot.
+            startVectorSequence();
+        } catch (Throwable t) {
+            DfLog.w(COMP, "vector sequence start failed: " + t);
+        }
     }
 
     /**
@@ -666,7 +677,6 @@ public final class DfService extends Service {
             }
             DfLog.i(COMP, "module stages already applied this boot");
             applyLateLoadFixups();
-            startVectorSequence(bootId);
             return;
         }
         try {
@@ -683,7 +693,6 @@ public final class DfService extends Service {
         }
         DfLog.i(COMP, "late-load result: " + out);
         applyLateLoadFixups();
-        startVectorSequence(bootId);
     }
 
     /**
@@ -744,10 +753,23 @@ public final class DfService extends Service {
      * a live vectord, writes the per-boot flag before any kill, and never
      * kills twice.
      */
-    private void startVectorSequence(final String bootId) {
+    private static final AtomicBoolean sVectorSeqStarted = new AtomicBoolean(false);
+
+    private void startVectorSequence() {
+        if (!sVectorSeqStarted.compareAndSet(false, true)) {
+            return;
+        }
         final Context ctx = getApplicationContext();
         Thread t = new Thread(() -> {
             try {
+                String bootId = DfShell.exec(
+                        "cat /proc/sys/kernel/random/boot_id 2>/dev/null", 4000);
+                bootId = bootId == null ? ""
+                        : bootId.trim().replaceAll("[^0-9a-zA-Z-]", "");
+                if (bootId.isEmpty()) {
+                    sVectorSeqStarted.set(false);
+                    return;
+                }
                 vectorSequence(ctx, bootId);
             } catch (Throwable err) {
                 DfLog.w(COMP, "vector sequence failed: " + err);
@@ -761,11 +783,13 @@ public final class DfService extends Service {
         if (flag.exists()) {
             return;
         }
+        DfLog.i(COMP, "vector seq: start boot=" + bootId);
         String enabled = DfShell.exec(
                 "test -f /data/adb/modules/zygisk_vector/module.prop"
                         + " && ! test -e /data/adb/modules/zygisk_vector/disable"
                         + " && echo __df_vector_on", 8000);
         if (enabled == null || !enabled.contains("__df_vector_on")) {
+            DfLog.i(COMP, "vector seq: zygisk_vector module absent/disabled, skipping");
             return;
         }
         // Wait for vectord (service stage started it during late-load; allow
