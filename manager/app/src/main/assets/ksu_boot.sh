@@ -421,14 +421,19 @@ fi
 
 # --- Trigger KernelSU boot stages in order ---
 touch_lock_heartbeat
+log_msg "stages begin uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 # KernelSU stages must run in the ksu domain, exactly like a normal boot
 # (init execs ksud with seclabel u:r:ksu:s0). This handoff shell runs in
 # init domain, where SELinux denies the metamodule loop mount
 # ("mount: permission denied (are you root?)", avc init loop_device:blk_file
 # ioctl). Verified on device: the same official commands from a su shell
 # mount the image and apply overlays into init's mount namespace (visible to
-# apps). /system/bin/su is KernelSU's own su; fall back to a direct call if
-# it is unavailable so a failed su never regresses the boot.
+# apps). /system/bin/su is KernelSU's own su, installed into /system by
+# `ksud install` - run that first, because /system is fresh on every cold
+# boot and su does not exist yet when this script starts. Fall back to a
+# direct call if su is unavailable or fails, so it never regresses the boot.
+log_msg "running: $KSUD install"
+"$KSUD" install >> "$LOG" 2>&1 || log_msg "warn: ksud install rc=$?"
 run_stage() {
     desc="$1"; shift
     if [ -x /system/bin/su ]; then
@@ -457,6 +462,7 @@ run_stage "$KSUD post-fs-data" "$KSUD" post-fs-data || log_msg "warn: ksud post-
 # above; service/boot-completed stages run inside late-load, so the old
 # manual calls are gone. See the domain note above for the su wrapper.
 run_stage "$KSUD late-load --package-name $APP_PKG" "$KSUD" late-load --package-name "$APP_PKG" || log_msg "warn: ksud late-load rc=$?"
+log_msg "stages done uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 
 # --- Keep-alive hardening (best effort, never fails the boot) ---
 # Doze whitelist + background appops keep HyperOS from freezing the watchdog,
