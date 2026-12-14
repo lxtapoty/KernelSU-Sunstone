@@ -430,15 +430,20 @@ touch_lock_heartbeat
 # false-positived through the /data/adb/metamodule symlink on this device
 # (block never ran, no log lines). Attempt unconditionally and log the
 # outcome; EBUSY (already mounted) is fine.
-log_msg "metamodule pre-mount check: $(ls -l /data/adb/metamodule/modules.img 2>&1)"
-mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1
-mrc=$?
-if [ $mrc -eq 0 ]; then
-    log_msg "metamodule image mounted (manual pre-mount)"
-elif grep -q modules.img /proc/mounts; then
+# Pre-mount the ext4 image via an explicitly bound loop device: toybox
+# `mount -o loop <file>` falls back to fstab lookup for regular-file
+# sources on this build ("bad /etc/fstab"), and ksud-spawned scripts
+# cannot loop-mount in manual late-load invocation (EPERM, see log).
+# losetup -f --show works from this init-context shell (verified from su).
+if grep -q modules.img /proc/mounts; then
     log_msg "metamodule image already mounted (manual pre-mount skipped)"
 else
-    log_msg "metamodule image manual mount FAILED rc=$mrc"
+    LOOPDEV=$(toybox losetup -f --show /data/adb/metamodule/modules.img 2>>"$LOG")
+    if [ -n "$LOOPDEV" ] && mount -t ext4 -o rw,noatime "$LOOPDEV" /data/adb/metamodule/mnt >> "$LOG" 2>&1; then
+        log_msg "metamodule image mounted (manual pre-mount via $LOOPDEV)"
+    else
+        log_msg "metamodule image manual mount FAILED loopdev=$LOOPDEV"
+    fi
 fi
 
 log_msg "running: $KSUD post-fs-data"
