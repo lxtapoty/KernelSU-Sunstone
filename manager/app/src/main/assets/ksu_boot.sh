@@ -430,16 +430,15 @@ touch_lock_heartbeat
 # false-positived through the /data/adb/metamodule symlink on this device
 # (block never ran, no log lines). Attempt unconditionally and log the
 # outcome; EBUSY (already mounted) is fine.
-if [ -f /data/adb/metamodule/modules.img ]; then
-    mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1
-    mrc=$?
-    if [ $mrc -eq 0 ]; then
-        log_msg "metamodule image mounted (manual pre-mount)"
-    elif grep -q modules.img /proc/mounts; then
-        log_msg "metamodule image already mounted (manual pre-mount skipped)"
-    else
-        log_msg "metamodule image manual mount FAILED rc=$mrc"
-    fi
+log_msg "metamodule pre-mount check: $(ls -l /data/adb/metamodule/modules.img 2>&1)"
+mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1
+mrc=$?
+if [ $mrc -eq 0 ]; then
+    log_msg "metamodule image mounted (manual pre-mount)"
+elif grep -q modules.img /proc/mounts; then
+    log_msg "metamodule image already mounted (manual pre-mount skipped)"
+else
+    log_msg "metamodule image manual mount FAILED rc=$mrc"
 fi
 
 log_msg "running: $KSUD post-fs-data"
