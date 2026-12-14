@@ -426,20 +426,32 @@ touch_lock_heartbeat
 # manual late-load invocation (observed on full boots: metamount.sh
 # "mount: permission denied", while soft reboots - image already mounted
 # at install time - worked). With the image pre-mounted, metamount only
-# has to apply the overlay layers. Guard via /proc/mounts text, not
-# mountpoint(1): toybox mountpoint false-positived through the
-# /data/adb/metamodule symlink on this device (block never ran).
-if [ -f /data/adb/metamodule/modules.img ] && ! grep -q modules.img /proc/mounts 2>/dev/null; then
-    mkdir -p /data/adb/metamodule/mnt
-    if mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1; then
+# has to apply the overlay layers. No mountpoint guard: toybox mountpoint
+# false-positived through the /data/adb/metamodule symlink on this device
+# (block never ran, no log lines). Attempt unconditionally and log the
+# outcome; EBUSY (already mounted) is fine.
+if [ -f /data/adb/metamodule/modules.img ]; then
+    mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1
+    mrc=$?
+    if [ $mrc -eq 0 ]; then
         log_msg "metamodule image mounted (manual pre-mount)"
+    elif grep -q modules.img /proc/mounts; then
+        log_msg "metamodule image already mounted (manual pre-mount skipped)"
     else
-        log_msg "metamodule image manual mount FAILED rc=$?"
+        log_msg "metamodule image manual mount FAILED rc=$mrc"
     fi
 fi
 
 log_msg "running: $KSUD post-fs-data"
 "$KSUD" post-fs-data >> "$LOG" 2>&1 || log_msg "warn: ksud post-fs-data rc=$?"
+
+# Apply overlay layers from this shell as well: ksud's internal metamount
+# runs in its script context (image mount denied there, see above), while
+# layers must land in the init mount namespace that zygote forks from.
+# Idempotent - already-mounted targets are skipped by meta-overlayfs.
+if [ -x /data/adb/metamodule/metamount.sh ]; then
+    /data/adb/metamodule/metamount.sh >> "$LOG" 2>&1 || log_msg "warn: manual metamount rc=$?"
+fi
 
 log_msg "running: $KSUD services"
 "$KSUD" services >> "$LOG" 2>&1 || log_msg "warn: ksud services rc=$?"
