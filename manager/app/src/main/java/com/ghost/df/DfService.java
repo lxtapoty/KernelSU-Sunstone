@@ -701,21 +701,31 @@ public final class DfService extends Service {
      * </ul>
      */
     private void applyLateLoadFixups() {
-        try {
-            String out = DfShell.exec(
-                    "/data/adb/ksud sepolicy patch 'allow init zygote unix_stream_socket accept'"
-                            // stdin is the script feed for exec(); without </dev/null the
-                            // ksud child can swallow the remaining script lines.
-                            + " </dev/null 2>&1; /data/adb/ksud feature set sulog 0 </dev/null 2>&1"
-                            + "; /data/adb/ksud feature save </dev/null 2>&1", 30000);
-            out = out == null ? "" : out.trim();
-            if (out.length() > 300) {
-                out = out.substring(out.length() - 300);
+        // Three separate exec() calls on purpose: chaining them with ';' in
+        // one script silently dropped everything after the first command
+        // when run from the app (only the sepolicy patch took effect).
+        // </dev/null keeps ksud from consuming the script feed either way.
+        String[] cmds = {
+                "/data/adb/ksud sepolicy patch 'allow init zygote unix_stream_socket accept' </dev/null 2>&1",
+                "/data/adb/ksud feature set sulog 0 </dev/null 2>&1",
+                "/data/adb/ksud feature save </dev/null 2>&1",
+        };
+        StringBuilder sb = new StringBuilder();
+        for (String cmd : cmds) {
+            try {
+                String out = DfShell.exec(cmd, 20000);
+                if (out != null) {
+                    sb.append(out.trim()).append(" | ");
+                }
+            } catch (Throwable t) {
+                DfLog.w(COMP, "late-load fixup failed: " + t);
             }
-            DfLog.i(COMP, "late-load fixups: " + out);
-        } catch (Throwable t) {
-            DfLog.w(COMP, "late-load fixups failed: " + t);
         }
+        String combined = sb.toString().trim();
+        if (combined.length() > 400) {
+            combined = combined.substring(combined.length() - 400);
+        }
+        DfLog.i(COMP, "late-load fixups: " + combined);
     }
 
     private void recoverOnce() {
