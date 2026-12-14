@@ -426,28 +426,23 @@ log_msg "stages begin uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 # (init execs ksud with seclabel u:r:ksu:s0). This handoff shell runs in
 # init domain, where SELinux denies the metamodule loop mount
 # ("mount: permission denied (are you root?)", avc init loop_device:blk_file
-# ioctl). Verified on device: the same official commands from a su shell
-# mount the image and apply overlays into init's mount namespace (visible to
-# apps). /system/bin/su is KernelSU's own su, installed into /system by
-# `ksud install` - run that first, because /system is fresh on every cold
-# boot and su does not exist yet when this script starts. Fall back to a
-# direct call if su is unavailable or fails, so it never regresses the boot.
-log_msg "running: $KSUD install"
-"$KSUD" install >> "$LOG" 2>&1 || log_msg "warn: ksud install rc=$?"
+# ioctl). /system/bin/su is a virtual path synthesized by the kernel's
+# su_compat feature and is not visible from init, but ksud itself can spawn a
+# ksu-domain root shell: `ksud debug su` (verified on device: from shell
+# domain it yields uid 0 in u:r:ksu:s0, and the same official commands there
+# mount the image and apply overlays into init's mount namespace). Pipe the
+# stage command through it, with a direct fallback if the shell exits bad.
+log_msg "stages begin uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 run_stage() {
     desc="$1"; shift
-    if [ -x /system/bin/su ]; then
-        su_cmd="/system/bin/su"
-        if [ -x /system/bin/timeout ]; then
-            su_cmd="/system/bin/timeout 90 /system/bin/su"
-        fi
-        log_msg "running via su: $desc"
-        $su_cmd -c "$*" >> "$LOG" 2>&1
+    if [ -x "$KSUD" ]; then
+        log_msg "running via ksu shell: $desc"
+        printf '%s\n' "id" "$*" | "$KSUD" debug su >> "$LOG" 2>&1
         rc=$?
         if [ "$rc" -eq 0 ]; then
             return 0
         fi
-        log_msg "warn: su stage rc=$rc; retrying direct: $desc"
+        log_msg "warn: ksu shell stage rc=$rc; retrying direct: $desc"
     fi
     log_msg "running: $desc"
     "$@" >> "$LOG" 2>&1
