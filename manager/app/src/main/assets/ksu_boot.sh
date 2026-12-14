@@ -426,8 +426,10 @@ touch_lock_heartbeat
 # manual late-load invocation (observed on full boots: metamount.sh
 # "mount: permission denied", while soft reboots - image already mounted
 # at install time - worked). With the image pre-mounted, metamount only
-# has to apply the overlay layers.
-if [ -f /data/adb/metamodule/modules.img ] && ! mountpoint -q /data/adb/metamodule/mnt 2>/dev/null; then
+# has to apply the overlay layers. Guard via /proc/mounts text, not
+# mountpoint(1): toybox mountpoint false-positived through the
+# /data/adb/metamodule symlink on this device (block never ran).
+if [ -f /data/adb/metamodule/modules.img ] && ! grep -q modules.img /proc/mounts 2>/dev/null; then
     mkdir -p /data/adb/metamodule/mnt
     if mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1; then
         log_msg "metamodule image mounted (manual pre-mount)"
