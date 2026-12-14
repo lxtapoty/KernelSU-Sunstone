@@ -421,6 +421,21 @@ fi
 
 # --- Trigger KernelSU boot stages in order ---
 touch_lock_heartbeat
+# Mount the metamodule ext4 image from this (init-context, full-cap) shell
+# first: inside ksud-spawned module scripts the loop mount is denied in
+# manual late-load invocation (observed on full boots: metamount.sh
+# "mount: permission denied", while soft reboots - image already mounted
+# at install time - worked). With the image pre-mounted, metamount only
+# has to apply the overlay layers.
+if [ -f /data/adb/metamodule/modules.img ] && ! mountpoint -q /data/adb/metamodule/mnt 2>/dev/null; then
+    mkdir -p /data/adb/metamodule/mnt
+    if mount -t ext4 -o loop,rw,noatime /data/adb/metamodule/modules.img /data/adb/metamodule/mnt >> "$LOG" 2>&1; then
+        log_msg "metamodule image mounted (manual pre-mount)"
+    else
+        log_msg "metamodule image manual mount FAILED rc=$?"
+    fi
+fi
+
 log_msg "running: $KSUD post-fs-data"
 "$KSUD" post-fs-data >> "$LOG" 2>&1 || log_msg "warn: ksud post-fs-data rc=$?"
 
