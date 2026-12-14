@@ -666,6 +666,7 @@ public final class DfService extends Service {
             }
             DfLog.i(COMP, "module stages already applied this boot");
             applyLateLoadFixups();
+            startVectorSequence(bootId);
             return;
         }
         try {
@@ -682,6 +683,7 @@ public final class DfService extends Service {
         }
         DfLog.i(COMP, "late-load result: " + out);
         applyLateLoadFixups();
+        startVectorSequence(bootId);
     }
 
     /**
@@ -726,6 +728,121 @@ public final class DfService extends Service {
             combined = combined.substring(combined.length() - 400);
         }
         DfLog.i(COMP, "late-load fixups: " + combined);
+    }
+
+    /**
+     * Vector (Xposed) activation sequencing for late-load, once per boot.
+     *
+     * <p>Verified on device: the Zygisk provider rearms the already-running
+     * system_server during late-load, before Vector's {@code vectord} daemon
+     * has started. Vector's native lib then polls for the {@code serial_vector}
+     * binder for only ~10 s, misses it, and aborts framework activation for
+     * that system_server instance (vectord itself comes up fine a minute
+     * later). Restarting system_server once vectord is already running lets
+     * the freshly forked system_server's lib find the binder on its first
+     * poll. Strictly guarded: requires the zygisk_vector module enabled and
+     * a live vectord, writes the per-boot flag before any kill, and never
+     * kills twice.
+     */
+    private void startVectorSequence(final String bootId) {
+        final Context ctx = getApplicationContext();
+        Thread t = new Thread(() -> {
+            try {
+                vectorSequence(ctx, bootId);
+            } catch (Throwable err) {
+                DfLog.w(COMP, "vector sequence failed: " + err);
+            }
+        }, "df-vector-seq");
+        t.start();
+    }
+
+    private void vectorSequence(Context ctx, String bootId) {
+        File flag = new File(ctx.getFilesDir(), ".vectorseq_" + bootId);
+        if (flag.exists()) {
+            return;
+        }
+        String enabled = DfShell.exec(
+                "test -f /data/adb/modules/zygisk_vector/module.prop"
+                        + " && ! test -e /data/adb/modules/zygisk_vector/disable"
+                        + " && echo __df_vector_on", 8000);
+        if (enabled == null || !enabled.contains("__df_vector_on")) {
+            return;
+        }
+        // Wait for vectord (service stage started it during late-load; allow
+        // generous time for its Java daemon to come up).
+        int vectordPid = 0;
+        for (int i = 0; i < 12; i++) {
+            vectordPid = pidof("vectord");
+            if (vectordPid > 0) {
+                break;
+            }
+            sleepQuiet(10000);
+        }
+        if (vectordPid <= 0) {
+            DfLog.i(COMP, "vector seq: vectord not running, skipping system_server restart");
+            return;
+        }
+        int ssPid = pidof("system_server");
+        if (ssPid <= 0) {
+            DfLog.w(COMP, "vector seq: no system_server pid, skipping");
+            return;
+        }
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            flag.createNewFile();
+        } catch (Throwable ignored) {
+        }
+        File[] old = getFilesDir().listFiles((dir, name) -> name.startsWith(".vectorseq_")
+                && !name.equals(flag.getName()));
+        if (old != null) {
+            for (File f : old) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+        DfLog.i(COMP, "vector seq: vectord=" + vectordPid + " system_server=" + ssPid
+                + "; restarting system_server once");
+        DfShell.exec("kill " + ssPid + " </dev/null 2>&1", 8000);
+        int newSs = 0;
+        for (int i = 0; i < 12; i++) {
+            sleepQuiet(5000);
+            int p = pidof("system_server");
+            if (p > 0 && p != ssPid) {
+                newSs = p;
+                break;
+            }
+        }
+        DfLog.i(COMP, "vector seq: system_server restarted old=" + ssPid + " new=" + newSs);
+        if (newSs > 0 && pidof("vectord") <= 0) {
+            DfLog.i(COMP, "vector seq: vectord died with old system_server; relaunching");
+            DfShell.exec("cd /data/adb/modules/zygisk_vector"
+                    + " && /data/adb/ksu/bin/busybox unshare --propagation slave -m"
+                    + " /data/adb/modules/zygisk_vector/daemon --system-server-max-retry=3"
+                    + " >/data/local/tmp/vectord.out 2>&1 </dev/null &", 10000);
+            sleepQuiet(5000);
+            DfLog.i(COMP, "vector seq: vectord after relaunch=" + pidof("vectord"));
+        }
+    }
+
+    private int pidof(String name) {
+        String out = DfShell.exec("pidof " + name + " 2>/dev/null", 5000);
+        if (out == null) {
+            return 0;
+        }
+        out = out.trim().split("\\s+")[0];
+        try {
+            return Integer.parseInt(out);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void recoverOnce() {
