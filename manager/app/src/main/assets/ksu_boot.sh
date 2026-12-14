@@ -421,47 +421,20 @@ fi
 
 # --- Trigger KernelSU boot stages in order ---
 touch_lock_heartbeat
-# Mount the metamodule ext4 image from this (init-context, full-cap) shell
-# first: inside ksud-spawned module scripts the loop mount is denied in
-# manual late-load invocation (observed on full boots: metamount.sh
-# "mount: permission denied", while soft reboots - image already mounted
-# at install time - worked). With the image pre-mounted, metamount only
-# has to apply the overlay layers. No mountpoint guard: toybox mountpoint
-# false-positived through the /data/adb/metamodule symlink on this device
-# (block never ran, no log lines). Attempt unconditionally and log the
-# outcome; EBUSY (already mounted) is fine.
-# Pre-mount the ext4 image via an explicitly bound loop device: toybox
-# `mount -o loop <file>` falls back to fstab lookup for regular-file
-# sources on this build ("bad /etc/fstab"), and ksud-spawned scripts
-# cannot loop-mount in manual late-load invocation (EPERM, see log).
-# losetup -f --show works from this init-context shell (verified from su).
-if grep -q modules.img /proc/mounts; then
-    log_msg "metamodule image already mounted (manual pre-mount skipped)"
-else
-    LOOPDEV=$(toybox losetup -f --show /data/adb/metamodule/modules.img 2>>"$LOG")
-    if [ -n "$LOOPDEV" ] && mount -t ext4 -o rw,noatime "$LOOPDEV" /data/adb/metamodule/mnt >> "$LOG" 2>&1; then
-        log_msg "metamodule image mounted (manual pre-mount via $LOOPDEV)"
-    else
-        log_msg "metamodule image manual mount FAILED loopdev=$LOOPDEV"
-    fi
-fi
-
 log_msg "running: $KSUD post-fs-data"
 "$KSUD" post-fs-data >> "$LOG" 2>&1 || log_msg "warn: ksud post-fs-data rc=$?"
 
-# Apply overlay layers from this shell as well: ksud's internal metamount
-# runs in its script context (image mount denied there, see above), while
-# layers must land in the init mount namespace that zygote forks from.
-# Idempotent - already-mounted targets are skipped by meta-overlayfs.
-if [ -x /data/adb/metamodule/metamount.sh ]; then
-    /data/adb/metamodule/metamount.sh >> "$LOG" 2>&1 || log_msg "warn: manual metamount rc=$?"
-fi
-
-log_msg "running: $KSUD services"
-"$KSUD" services >> "$LOG" 2>&1 || log_msg "warn: ksud services rc=$?"
-
-log_msg "running: $KSUD boot-completed"
-"$KSUD" boot-completed >> "$LOG" 2>&1 || log_msg "warn: ksud boot-completed rc=$?"
+# Official late-load stages (metamount + post-mount + service +
+# boot-completed) in ksud's own context. Verified on device: with the
+# custom-signed ko already loaded above, `ksud late-load` skips its
+# embedded-ko load and runs the mount/stage pipeline properly
+# (metamodule image mounts, overlays apply, manager restarts itself) -
+# unlike the manual post-fs-data-only invocation, whose script context
+# cannot loop-mount the metamodule image. post-fs-data.sh compat is
+# kept by the explicit post-fs-data call above; service/boot-completed
+# stages run inside late-load, so the old manual calls are gone.
+log_msg "running: $KSUD late-load"
+"$KSUD" late-load --package-name "$APP_PKG" >> "$LOG" 2>&1 || log_msg "warn: ksud late-load rc=$?"
 
 # --- Keep-alive hardening (best effort, never fails the boot) ---
 # Doze whitelist + background appops keep HyperOS from freezing the watchdog,
