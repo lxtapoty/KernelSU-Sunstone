@@ -752,21 +752,18 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_VERSION }}
-          name: "KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12R Pro (sunstone)"
+          name: "KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12/Note 12R Pro (sunstone)"
           files: dist/*
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-pre') }}
           body: |
-            **KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12R Pro (sunstone)**
-
-            Redmi Note 12 与 Redmi Note 12R Pro 同属 `sunstone` 平台（SM4375 / GKI 5.4），
-            本发布的两个产物同时适用于这两款机型。
+            **KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12/Note 12R Pro (sunstone)**
 
             | 项目 | 值 |
             |---|---|
             | KernelSU 基线 | `${{ env.KSU_RELEASE_TAG }}` |
             | 内核 | `${{ env.KERNELRELEASE }}` (SM4375, GKI 5.4) |
-            | 设备 | Redmi Note 12R Pro / Redmi Note 12 (`sunstone`) |
+            | 设备 | Redmi Note 12/Note 12R Pro (`sunstone`) |
             | Android | minSdk `${{ env.ANDROID_MIN_SDK }}` · targetSdk `${{ env.ANDROID_TARGET_SDK }}` |
             | 签名模式 | `${{ env.SIGNING_MODE }}` |
             | V2 证书 | `${{ env.KSU_EXPECTED_SIZE }}` / `${{ env.KSU_EXPECTED_HASH }}` |
