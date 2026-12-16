@@ -438,15 +438,19 @@ jobs:
               || { echo "::error::SunstoneCard.kt is missing '${probe}'"; exit 1; }
           done
 
-          # v1.2: HyperOS auto-start detection & one-tap toggle live in
-          # KeepAliveHelper and must be surfaced by the status card.
+          # HyperOS auto-start detection lives in KeepAliveHelper and must be
+          # surfaced by the status card; the card only guides the user to the
+          # system Auto-start page (no root/AppOps writes).
           KEEP_ALIVE="KernelSU/manager/app/src/main/java/com/ghost/df/KeepAliveHelper.java"
-          for probe in 'com.lbe.security.miui.permmgr/active' 'queryAutoStart' 'setAutoStart'; do
+          for probe in 'com.lbe.security.miui.permmgr/active' 'queryAutoStart' 'openAutoStartSettings'; do
             grep -qF "${probe}" "${KEEP_ALIVE}" \
               || { echo "::error::KeepAliveHelper.java is missing '${probe}'"; exit 1; }
           done
-          grep -qF 'KeepAliveHelper.setAutoStart' "${SUNSTONE_CARD}" \
-            || { echo "::error::SunstoneCard.kt does not call KeepAliveHelper.setAutoStart"; exit 1; }
+          grep -qF 'KeepAliveHelper.openAutoStartSettings' "${SUNSTONE_CARD}" \
+            || { echo "::error::SunstoneCard.kt does not call KeepAliveHelper.openAutoStartSettings"; exit 1; }
+          if grep -qF 'setAutoStart' "${KEEP_ALIVE}" "${SUNSTONE_CARD}"; then
+            echo "::error::removed root setAutoStart helper is still referenced"; exit 1
+          fi
 
           # v1.5: the breaker must tolerate a fresh strike (the handoff is still
           # verifying) and the watchdog must be able to re-fork itself once a boot.
