@@ -1,0 +1,7 @@
+id=dfmeta
+name=DF Matrix Metamodule
+version=1.0
+versionCode=1
+author=dfroot
+description=Minimal overlayfs metamodule used by the module mount matrix test
+metamodule=1

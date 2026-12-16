@@ -1,0 +1,6 @@
+id=dfprobe
+name=DF Matrix Probe Module
+version=1.0
+versionCode=1
+author=dfroot
+description=Regular module fixture for the module mount matrix test

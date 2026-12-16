@@ -37,3 +37,6 @@ Thumbs.db
 
 # Kernel modules are always built in CI; never ship a stale .ko
 kernel-module/*.ko
+
+# Matrix fixture ext4 image is generated locally (mke2fs -d)
+scripts/matrix/modules.img

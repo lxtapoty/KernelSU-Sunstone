@@ -178,9 +178,13 @@ write_stages() {   # $1 = rc, $2 = overlay state
     _mods=$(ls -1 /data/adb/modules 2>/dev/null | wc -l | tr -cd '0-9')
     [ -n "$_mods" ] || _mods=0
     _up=$(cut -d. -f1 /proc/uptime 2>/dev/null | tr -cd '0-9')
+    # Number of mounts tagged source=KSU: the metamodule contract requires that
+    # tag, so it doubles as "how many partitions the metamodule actually stacked".
+    _ksu=$(awk '$1=="KSU"{n++} END{print n+0}' /proc/1/mounts 2>/dev/null | tr -cd '0-9')
+    [ -n "$_ksu" ] || _ksu=0
     _tmp="$APP_FILES/.ksu_stages.sh.tmp.$$"
-    printf 'boot_id=%s\nrc=%s\nmount=%s\nmodules=%s\nuptime=%s\n' \
-        "$BOOT_ID" "$1" "$2" "$_mods" "$_up" > "$_tmp" 2>/dev/null
+    printf 'boot_id=%s\nrc=%s\nmount=%s\nmodules=%s\nmeta=%s\nstacked=%s\nuptime=%s\n' \
+        "$BOOT_ID" "$1" "$2" "$_mods" "$(metamodule_id)" "$_ksu" "$_up" > "$_tmp" 2>/dev/null
     [ -n "$APPU" ] && chown "$APPU:$APPU" "$_tmp" 2>/dev/null
     chmod 644 "$_tmp" 2>/dev/null
     mv -f "$_tmp" "$STAGES_FILE" 2>/dev/null
@@ -189,14 +193,26 @@ write_stages() {   # $1 = rc, $2 = overlay state
     sync
 }
 
-# overlay = meta-overlayfs really stacked the module roots; none = nothing to
-# mount (no metamodule / no modules.img / modules disabled).
+# overlay = the metamodule really stacked module roots; none = nothing to mount
+# (no metamodule / no modules.img / modules disabled).
+#
+# The metamodule contract (tiann/KernelSU docs, "元模块") requires every mount it
+# performs to carry source=KSU precisely so the core can recognise them - so a
+# "KSU" token in /proc/1/mounts is the authoritative signal. The older greps are
+# kept for metamodules that mount from their own image path.
 overlay_state() {
-    if grep -q -e 'meta-overlayfs' -e '/data/adb/modules' /proc/1/mounts 2>/dev/null; then
+    if grep -q -e KSU -e meta-overlayfs -e /data/adb/modules /proc/1/mounts 2>/dev/null; then
         echo overlay
     else
         echo none
     fi
+}
+
+# basename of the active metamodule (via /data/adb/metamodule -> modules/<id>).
+metamodule_id() {
+    _m=$(readlink /data/adb/metamodule 2>/dev/null)
+    [ -n "$_m" ] || { echo none; return; }
+    basename "$_m" 2>/dev/null || echo none
 }
 
 read_attempt() {
