@@ -511,15 +511,16 @@ run_stage() {
     log_msg "running: $desc"
     "$@" >> "$LOG" 2>&1
 }
-run_stage "$KSUD post-fs-data" "$KSUD" post-fs-data || log_msg "warn: ksud post-fs-data rc=$?"
-
-# Official late-load stages (metamount + post-mount + service +
-# boot-completed). With the custom-signed ko already loaded above,
-# `ksud late-load` skips its embedded-ko load and runs the mount/stage
-# pipeline (metamodule image mounts, overlays apply, manager restarts
-# itself). post-fs-data.sh compat is kept by the explicit post-fs-data call
-# above; service/boot-completed stages run inside late-load, so the old
-# manual calls are gone. See the domain note above for the su wrapper.
+# Official late-load pipeline (metamount + post-mount + service +
+# boot-completed, plus sepolicy/system.prop). With the custom-signed ko
+# already loaded above, `ksud late-load` skips its embedded-ko load and runs
+# the mount/stage pipeline (metamodule image mounts, overlays apply, manager
+# restarts itself).
+#
+# Do NOT also call `ksud post-fs-data` here: on_post_fs_data() runs
+# exec_mount_script + post-mount too, so calling both stacks the metamodule's
+# overlay twice in one boot with the same upper/work (kernel logs "upperdir
+# is in-use ... undefined behavior"). late-load is the single pipeline.
 #
 # This is the ONLY late-load of the boot. The result is published in
 # .ksu_stages so the manager can tell "already done (with or without
