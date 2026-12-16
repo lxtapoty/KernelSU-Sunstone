@@ -17,9 +17,12 @@
 # shipped with the fixture; it holds upper/work and a copy of loose module
 # dirs (loose dirs are on f2fs and cannot be lowerdirs directly).
 #
-# Safety: lowerdir lists the real partition FIRST (leftmost is topmost in
-# overlayfs), so a module can only ADD files; it can never shadow a stock
-# system file. Any failure is logged and the partition is left untouched.
+# Stability first: this fixture does NOT overmount /system (or any real
+# partition). Mounting an overlay over /system inside init's mount namespace
+# was observed to break adbd's /system view minutes later on sunstone. The
+# matrix therefore exercises the full KernelSU metamodule pipeline
+# (module.prop/disable/skip_mount, metamount.sh, source=KSU, image mount, stage
+# scripts) against a harmless directory under /data/local/tmp/dfmnt/<part>.
 
 MODDIR="${0%/*}"
 LOG=/data/local/tmp/dfmeta.log
@@ -28,6 +31,7 @@ IMG_MNT="$MODDIR/mnt"
 SCRATCH="$MODDIR/scratch.img"
 SCRATCH_MNT="$MODDIR/scratch"
 RW="$SCRATCH_MNT"
+MNT_ROOT=/data/local/tmp/dfmnt
 
 log() { echo "$*" >> "$LOG" 2>/dev/null; }
 
@@ -96,11 +100,17 @@ for part in system vendor product system_ext odm; do
     done
     [ "$n" -gt 0 ] || continue
     [ "$SCRATCH_READY" = "1" ] || continue
+    TARGET="$MNT_ROOT/$part"
+    mkdir -p "$TARGET" 2>/dev/null
+    if grep -q " $TARGET " /proc/mounts 2>/dev/null; then
+        log "$TARGET already mounted; skip"
+        continue
+    fi
     mkdir -p "$RW/upper_$part" "$RW/work_$part" 2>/dev/null
-    if mount -t overlay -o "lowerdir=$LOWER,upperdir=$RW/upper_$part,workdir=$RW/work_$part" KSU "/$part" >> "$LOG" 2>&1; then
-        log "mounted $part ($n module dirs) lower=$LOWER"
+    if mount -t overlay -o "lowerdir=$LOWER,upperdir=$RW/upper_$part,workdir=$RW/work_$part" KSU "$TARGET" >> "$LOG" 2>&1; then
+        log "mounted $part ($n module dirs) at $TARGET lower=$LOWER"
     else
-        log "overlay mount FAILED for $part rc=$? lower=$LOWER"
+        log "overlay mount FAILED for $part rc=$? target=$TARGET lower=$LOWER"
     fi
 done
 

@@ -34,6 +34,10 @@ clean_one() {
 reset_all() {
     umount -l "$MODS/.rw" 2>/dev/null || true
     rm -rf "$MODS/.rw"
+    for _p in system vendor product system_ext odm; do
+        umount -l "/data/local/tmp/dfmnt/$_p" 2>/dev/null || true
+    done
+    rm -rf /data/local/tmp/dfmnt
     clean_one dfmeta
     clean_one dfprobe
     clean_one dfprobe2
@@ -72,10 +76,11 @@ probe)
     echo "mods=$(ls -1 /data/adb/modules 2>/dev/null | tr '\n' ',' )"
     echo "metamodule=$(readlink /data/adb/metamodule 2>/dev/null)"
     echo "ksu_mounts=$(grep -c -e '^KSU ' -e ' KSU ' /proc/1/mounts 2>/dev/null | tr -cd '0-9')"
-    echo "system_mount=$(grep ' /system ' /proc/1/mounts 2>/dev/null | head -n 1)"
-    f=/system/etc/dfprobe.txt
+    echo "ksu_system_mounts=$(awk '$1=="KSU" && $2=="/system"{n++} END{print n+0}' /proc/1/mounts 2>/dev/null)"
+    echo "system_mount=$(grep ' /data/local/tmp/dfmnt/system ' /proc/1/mounts 2>/dev/null | head -n 1)"
+    f=/data/local/tmp/dfmnt/system/etc/dfprobe.txt
     [ -f "$f" ] && echo "probe_file=$(cat "$f")" || echo "probe_file=MISSING"
-    f=/system/etc/dfprobe2.txt
+    f=/data/local/tmp/dfmnt/system/etc/dfprobe2.txt
     [ -f "$f" ] && echo "probe_file2=$(cat "$f")" || echo "probe_file2=MISSING"
     echo "stage_log=$(cat "$STAGES" 2>/dev/null | tr '\n' ';')"
     echo "stages_file=$(cat "$FILES/.ksu_stages" 2>/dev/null | tr '\n' ';')"

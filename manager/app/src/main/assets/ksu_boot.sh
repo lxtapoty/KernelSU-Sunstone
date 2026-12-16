@@ -207,7 +207,10 @@ write_stages() {   # $1 = rc, $2 = overlay state
 # "KSU" token in /proc/1/mounts is the authoritative signal. The older greps are
 # kept for metamodules that mount from their own image path.
 overlay_state() {
-    if grep -q -e '^KSU ' -e ' KSU ' /proc/1/mounts 2>/dev/null; then
+    # Count with awk (the same probe write_stages uses): toybox `grep -q`
+    # under the init domain reported no match on a mount that awk saw.
+    _n=$(awk '$1=="KSU"{n++} END{print n+0}' /proc/1/mounts 2>/dev/null | tr -cd '0-9')
+    if [ -n "$_n" ] && [ "$_n" -gt 0 ] 2>/dev/null; then
         echo overlay
     else
         echo none

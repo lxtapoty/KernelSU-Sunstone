@@ -41,3 +41,7 @@ kernel-module/*.ko
 # Matrix fixture ext4 image is generated locally (mke2fs -d)
 scripts/matrix/modules.img
 scripts/matrix/scratch.img
+
+# Python test harness bytecode
+__pycache__/
+*.pyc

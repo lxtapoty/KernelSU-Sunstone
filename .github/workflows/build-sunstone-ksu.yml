@@ -569,12 +569,15 @@ jobs:
             -PMANAGER_VERSION_NAME="${RELEASE_VERSION}"
             -Dorg.gradle.internal.http.connectionTimeout=120000
             -Dorg.gradle.internal.http.socketTimeout=120000
+            -Dorg.gradle.internal.repository.max.tentatives=6
+            -Dorg.gradle.internal.repository.initial.backoff=2000
           )
-          for attempt in 1 2 3 4 5; do
-            echo "::group::gradle assembleRelease (attempt ${attempt}/5)"
-            if [ "${attempt}" -gt 1 ]; then
-              # A poisoned or half-written dependency cache fails every retry
-              # with the same "plugin not found"; use a throwaway Gradle home.
+          for attempt in 1 2 3 4 5 6 7 8; do
+            echo "::group::gradle assembleRelease (attempt ${attempt}/8)"
+            if [ "${attempt}" -eq 5 ] || [ "${attempt}" -eq 7 ]; then
+              # Reuse the normal cache for the first retries (a transient
+              # plugin-portal miss is usually gone within a minute); only
+              # fall back to a throwaway Gradle home after several misses.
               export GRADLE_USER_HOME="${RUNNER_TEMP}/gradle-retry-${attempt}"
               mkdir -p "${GRADLE_USER_HOME}"
               echo "::warning::retry ${attempt} uses a fresh Gradle home"
@@ -584,15 +587,18 @@ jobs:
               break
             fi
             echo "::endgroup::"
-            if [ "${attempt}" -eq 5 ]; then
-              echo "::error::gradle assembleRelease failed after 5 attempts"
+            if [ "${attempt}" -eq 8 ]; then
+              echo "::error::gradle assembleRelease failed after 8 attempts"
               exit 1
             fi
             case "${attempt}" in
-              1) delay=30 ;;
-              2) delay=60 ;;
-              3) delay=120 ;;
-              *) delay=180 ;;
+              1) delay=15 ;;
+              2) delay=30 ;;
+              3) delay=45 ;;
+              4) delay=60 ;;
+              5) delay=60 ;;
+              6) delay=90 ;;
+              *) delay=120 ;;
             esac
             echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in ${delay}s"
             sleep "${delay}"
@@ -961,9 +967,9 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          for attempt in 1 2 3 4 5; do
-            echo "::group::gradle assembleDebug (attempt ${attempt}/5)"
-            if [ "${attempt}" -gt 1 ]; then
+          for attempt in 1 2 3 4 5 6 7 8; do
+            echo "::group::gradle assembleDebug (attempt ${attempt}/8)"
+            if [ "${attempt}" -eq 5 ] || [ "${attempt}" -eq 7 ]; then
               export GRADLE_USER_HOME="${RUNNER_TEMP}/gradle-retry-${attempt}"
               mkdir -p "${GRADLE_USER_HOME}"
               echo "::warning::retry ${attempt} uses a fresh Gradle home"
@@ -977,20 +983,25 @@ jobs:
               -PKEY_PASSWORD="${KEY_PASSWORD_VAL}" \
               -PMANAGER_VERSION_NAME="${RELEASE_VERSION}-debug" \
               -Dorg.gradle.internal.http.connectionTimeout=120000 \
-              -Dorg.gradle.internal.http.socketTimeout=120000; then
+              -Dorg.gradle.internal.http.socketTimeout=120000 \
+              -Dorg.gradle.internal.repository.max.tentatives=6 \
+              -Dorg.gradle.internal.repository.initial.backoff=2000; then
               echo "::endgroup::"
               break
             fi
             echo "::endgroup::"
-            if [ "${attempt}" -eq 5 ]; then
-              echo "::error::gradle assembleDebug failed after 5 attempts"
+            if [ "${attempt}" -eq 8 ]; then
+              echo "::error::gradle assembleDebug failed after 8 attempts"
               exit 1
             fi
             case "${attempt}" in
-              1) delay=30 ;;
-              2) delay=60 ;;
-              3) delay=120 ;;
-              *) delay=180 ;;
+              1) delay=15 ;;
+              2) delay=30 ;;
+              3) delay=45 ;;
+              4) delay=60 ;;
+              5) delay=60 ;;
+              6) delay=90 ;;
+              *) delay=120 ;;
             esac
             echo "::warning::gradle attempt ${attempt} failed (transient?); retrying in ${delay}s"
             sleep "${delay}"

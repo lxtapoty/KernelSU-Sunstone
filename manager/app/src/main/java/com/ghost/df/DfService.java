@@ -748,7 +748,7 @@ public final class DfService extends Service {
         // there is nothing to mount - so it is only ever used to skip, never
         // as a reason to retry.
         String applied = DfShell.exec(
-                "grep -c -e '^KSU ' -e ' KSU ' -e meta-overlayfs /proc/1/mounts 2>/dev/null", 8000);
+                "awk '$1==\"KSU\"{n++} END{print n+0}' /proc/1/mounts 2>/dev/null", 8000);
         applied = applied == null ? "" : applied.trim();
         if (!applied.isEmpty() && !"0".equals(applied) && applied.matches("\\d+")) {
             DfLog.i(COMP, "module stages: overlay already applied by an earlier build;"

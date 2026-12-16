@@ -208,6 +208,9 @@ def collect(label, case, baseline, expected=None):
     want("verdict_boot_id", verdict.get("boot_id") == boot_id, verdict.get("boot_id", ""))
     want("verdict_rc_0", verdict.get("rc") == "0", verdict.get("rc", ""))
     want("root_ksu_domain", su("id | head -n 1").startswith("uid=0(root)") and "u:r:ksu:s0" in rec["raw"]["root_ctx"], rec["raw"]["root_ctx"])
+    # The matrix fixture mounts on /data/local/tmp/dfmnt/<part>, never on
+    # /system (overmounting /system in init ns destabilised adbd on sunstone).
+    want("no_ksu_mount_on_system", probe.get("ksu_system_mounts", "0") == "0", probe.get("ksu_system_mounts", "?"))
     want("kernelsu_loaded", rec["raw"]["modules_kernelsu"].strip() not in ("", "0"), rec["raw"]["modules_kernelsu"])
     want("bootstrap_gone", "GONE" in rec["raw"]["bootstrap"], rec["raw"]["bootstrap"])
     want("zombies_0", rec["raw"]["zombies"].strip() == "0", rec["raw"]["zombies"])
