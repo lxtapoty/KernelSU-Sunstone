@@ -1,0 +1,4 @@
+# The loop device kernel thread reads the ext4 layer images stored under
+# /data/adb/modules (adb_data_file). Without this the mount fails with
+# "EXT4-fs: unable to read superblock" after an avc denial from u:r:kernel:s0.
+allow kernel adb_data_file:file { read open getattr map }

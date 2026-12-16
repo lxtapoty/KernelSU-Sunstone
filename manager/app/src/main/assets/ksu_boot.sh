@@ -27,6 +27,12 @@ DISABLE_FLAG="/data/local/tmp/.disable_ksu"
 KSU_KO="$APP_FILES/kernelsu.ko"
 KSUD="/data/adb/ksud"
 RC="/system/bin/runcon u:r:shell:s0"
+# Stage scripts must run in the ksu domain. The handoff shell itself is started
+# by the bootstrap module's usermodehelper in the init domain; KernelSU's rule
+# "allow init ksu process *" lets init enter it with runcon, and ksu holds ALL
+# perms so the metamodule's loop mounts work. (From init, `ksud debug su` fails:
+# do_grant_root only lets uid 0 through when it is already in the ksu domain.)
+RCK="/system/bin/runcon u:r:ksu:s0"
 BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 
 LOCK_OWNED=0
@@ -201,7 +207,7 @@ write_stages() {   # $1 = rc, $2 = overlay state
 # "KSU" token in /proc/1/mounts is the authoritative signal. The older greps are
 # kept for metamodules that mount from their own image path.
 overlay_state() {
-    if grep -q -e KSU -e meta-overlayfs -e /data/adb/modules /proc/1/mounts 2>/dev/null; then
+    if grep -q -e '^KSU ' -e ' KSU ' /proc/1/mounts 2>/dev/null; then
         echo overlay
     else
         echo none
@@ -210,7 +216,8 @@ overlay_state() {
 
 # basename of the active metamodule (via /data/adb/metamodule -> modules/<id>).
 metamodule_id() {
-    _m=$(readlink /data/adb/metamodule 2>/dev/null)
+    _m=$($RCK /system/bin/readlink /data/adb/metamodule 2>/dev/null)
+    [ -n "$_m" ] || _m=$(readlink /data/adb/metamodule 2>/dev/null)
     [ -n "$_m" ] || { echo none; return; }
     basename "$_m" 2>/dev/null || echo none
 }
@@ -485,16 +492,21 @@ log_msg "stages begin uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 # domain it yields uid 0 in u:r:ksu:s0, and the same official commands there
 # mount the image and apply overlays into init's mount namespace). Pipe the
 # stage command through it, with a direct fallback if the shell exits bad.
+# Execute a ksud stage in the ksu domain. This handoff shell runs in the init
+# domain (started by the bootstrap usermodehelper), and init-domain processes
+# are denied the metamodule loop mount ioctl and cannot read /data/adb/modules
+# links; KernelSU's built-in "allow init ksu process *" rule makes runcon the
+# clean way in. Fall back to direct if the context change is unavailable.
 run_stage() {
     desc="$1"; shift
-    if [ -x "$KSUD" ]; then
-        log_msg "running via ksu shell: $desc"
-        printf '%s\n' "id" "$*" | "$KSUD" debug su >> "$LOG" 2>&1
+    if [ -x /system/bin/runcon ]; then
+        log_msg "running in ksu domain: $desc"
+        $RCK "$@" >> "$LOG" 2>&1
         rc=$?
         if [ "$rc" -eq 0 ]; then
             return 0
         fi
-        log_msg "warn: ksu shell stage rc=$rc; retrying direct: $desc"
+        log_msg "warn: ksu domain stage rc=$rc; retrying direct: $desc"
     fi
     log_msg "running: $desc"
     "$@" >> "$LOG" 2>&1

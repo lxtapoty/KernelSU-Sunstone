@@ -21,7 +21,7 @@
 # dfprobe/, modules.img). The image is prebuilt on the PC: busybox here has no
 # mke2fs.
 
-SRC=/data/local/tmp/df-matrix-src
+MSRC=/data/local/tmp/df-matrix-src
 MODS=/data/adb/modules
 FILES=/data/user/0/me.weishu.kernelsu/files
 LOG=/data/local/tmp/dfmeta.log
@@ -32,6 +32,8 @@ clean_one() {
 }
 
 reset_all() {
+    umount -l "$MODS/.rw" 2>/dev/null || true
+    rm -rf "$MODS/.rw"
     clean_one dfmeta
     clean_one dfprobe
     clean_one dfprobe2
@@ -42,8 +44,9 @@ reset_all() {
 install_meta() {
     clean_one dfmeta
     mkdir -p "$MODS/dfmeta"
-    cp -r "$SRC/dfmeta/." "$MODS/dfmeta/"
+    cp -r "$MSRC/dfmeta/." "$MODS/dfmeta/"
     chmod 755 "$MODS/dfmeta/metamount.sh" "$MODS/dfmeta/service.sh" 2>/dev/null
+    chmod -R a+rX "$MODS/dfmeta" 2>/dev/null
     ln -s /data/adb/modules/dfmeta /data/adb/metamodule
 }
 
@@ -52,13 +55,14 @@ install_probe() {   # $1 = id (default dfprobe), $2 = overlay file content
     text="${2:-dfprobe-ok}"
     clean_one "$id"
     mkdir -p "$MODS/$id/system/etc"
-    cp "$SRC/dfprobe/module.prop" "$MODS/$id/module.prop"
+    cp "$MSRC/dfprobe/module.prop" "$MODS/$id/module.prop"
     if [ "$id" != "dfprobe" ]; then
         sed -i "s/^id=.*/id=$id/" "$MODS/$id/module.prop" 2>/dev/null || true
     fi
     printf '%s\n' "$text" > "$MODS/$id/system/etc/$id.txt"
-    cp "$SRC/dfprobe/post-fs-data.sh" "$SRC/dfprobe/service.sh" "$SRC/dfprobe/boot-completed.sh" "$MODS/$id/"
+    cp "$MSRC/dfprobe/post-fs-data.sh" "$MSRC/dfprobe/post-mount.sh" "$MSRC/dfprobe/service.sh" "$MSRC/dfprobe/boot-completed.sh" "$MODS/$id/"
     chmod 755 "$MODS/$id/"*.sh 2>/dev/null
+    chmod -R a+rX "$MODS/$id" 2>/dev/null
 }
 
 case "$1" in
@@ -67,7 +71,7 @@ probe)
     echo "uptime=$(cut -d. -f1 /proc/uptime 2>/dev/null)"
     echo "mods=$(ls -1 /data/adb/modules 2>/dev/null | tr '\n' ',' )"
     echo "metamodule=$(readlink /data/adb/metamodule 2>/dev/null)"
-    echo "ksu_mounts=$(awk '$1==\"KSU\"{n++} END{print n+0}' /proc/1/mounts 2>/dev/null)"
+    echo "ksu_mounts=$(grep -c -e '^KSU ' -e ' KSU ' /proc/1/mounts 2>/dev/null | tr -cd '0-9')"
     echo "system_mount=$(grep ' /system ' /proc/1/mounts 2>/dev/null | head -n 1)"
     f=/system/etc/dfprobe.txt
     [ -f "$f" ] && echo "probe_file=$(cat "$f")" || echo "probe_file=MISSING"
@@ -86,10 +90,11 @@ apply)
     metadir) reset_all; install_meta; install_probe ;;
     metaimg)
         reset_all; install_meta
-        cp "$SRC/modules.img" "$MODS/dfmeta/modules.img"
+        cp "$MSRC/modules.img" "$MODS/dfmeta/modules.img"
         # module metadata exists, content comes from the image (dfprobe/...)
         mkdir -p "$MODS/dfprobe"
-        cp "$SRC/dfprobe/module.prop" "$MODS/dfprobe/module.prop"
+        cp "$MSRC/dfprobe/module.prop" "$MODS/dfprobe/module.prop"
+        chmod -R a+rX "$MODS/dfmeta" "$MODS/dfprobe" 2>/dev/null
         ;;
     metadis) reset_all; install_meta; install_probe; touch "$MODS/dfprobe/disable" ;;
     metaskip) reset_all; install_meta; install_probe; touch "$MODS/dfprobe/skip_mount" ;;

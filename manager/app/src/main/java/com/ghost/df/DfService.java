@@ -662,9 +662,10 @@ public final class DfService extends Service {
      * mistaken for "not applied yet", which is how the old
      * {@code grep meta-overlayfs/mnt /proc/1/mounts} probe retried forever.
      * (The metamodule contract tags every mount it makes with {@code source=KSU},
-     * so {@code KSU} in {@code /proc/1/mounts} is the authoritative "applied"
-     * signal; {@code meta-overlayfs} / {@code /data/adb/modules} are kept for
-     * metamodules that mount straight from their own image path.)
+     * so a line starting with {@code KSU } in {@code /proc/1/mounts} is the
+     * authoritative "applied" signal. The bare {@code /data/adb/modules} path
+     * token is deliberately NOT matched: loop images mounted under that
+     * directory would false-positive.)
      */
     private void applyModuleStagesOnce() {
         String bootId = readBootId();
@@ -747,7 +748,7 @@ public final class DfService extends Service {
         // there is nothing to mount - so it is only ever used to skip, never
         // as a reason to retry.
         String applied = DfShell.exec(
-                "grep -c -e KSU -e meta-overlayfs -e /data/adb/modules /proc/1/mounts 2>/dev/null", 8000);
+                "grep -c -e '^KSU ' -e ' KSU ' -e meta-overlayfs /proc/1/mounts 2>/dev/null", 8000);
         applied = applied == null ? "" : applied.trim();
         if (!applied.isEmpty() && !"0".equals(applied) && applied.matches("\\d+")) {
             DfLog.i(COMP, "module stages: overlay already applied by an earlier build;"

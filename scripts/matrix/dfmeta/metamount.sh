@@ -8,6 +8,15 @@
 #     skip_mount); content either sits right there (system/, vendor/, ...) or
 #     inside an ext4 image at $MODDIR/modules.img mounted on $MODDIR/mnt
 #
+# Device quirks this fixture has to work around (both confirmed on sunstone):
+#   - /data is f2fs and this kernel's overlayfs rejects f2fs as lower OR upper
+#     ("overlayfs: filesystem on '...' not supported")
+#   - tmpfs as upper fails under SELinux ("no security xattr handler")
+# so every layer overlayfs sees lives on an ext4 loop image, exactly why the
+# real meta-overlayfs keeps modules.img. scratch.img is an empty ext4 image
+# shipped with the fixture; it holds upper/work and a copy of loose module
+# dirs (loose dirs are on f2fs and cannot be lowerdirs directly).
+#
 # Safety: lowerdir lists the real partition FIRST (leftmost is topmost in
 # overlayfs), so a module can only ADD files; it can never shadow a stock
 # system file. Any failure is logged and the partition is left untouched.
@@ -16,25 +25,36 @@ MODDIR="${0%/*}"
 LOG=/data/local/tmp/dfmeta.log
 IMG="$MODDIR/modules.img"
 IMG_MNT="$MODDIR/mnt"
-RW=/data/adb/modules/.rw
+SCRATCH="$MODDIR/scratch.img"
+SCRATCH_MNT="$MODDIR/scratch"
+RW="$SCRATCH_MNT"
 
 log() { echo "$*" >> "$LOG" 2>/dev/null; }
 
 log "--- metamount start meta=$(basename "$MODDIR") ---"
 
+mount_image() {   # $1 = image, $2 = mnt dir, $3 = tag
+    [ -f "$1" ] || return 1
+    mkdir -p "$2" 2>/dev/null
+    if grep -q " $2 " /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+    if mount -t ext4 -o loop,rw,noatime "$1" "$2" >> "$LOG" 2>&1; then
+        log "$3 mounted at $2"
+        return 0
+    fi
+    log "$3 mount FAILED ($1)"
+    return 1
+}
+
 CONTENT_ROOT=""
-if [ -f "$IMG" ]; then
-    mkdir -p "$IMG_MNT" 2>/dev/null
-    if ! grep -q " $IMG_MNT " /proc/mounts 2>/dev/null; then
-        if mount -t ext4 -o loop,rw,noatime "$IMG" "$IMG_MNT" >> "$LOG" 2>&1; then
-            log "image mounted at $IMG_MNT"
-        else
-            log "image mount FAILED (continuing without image)"
-        fi
-    fi
-    if grep -q " $IMG_MNT " /proc/mounts 2>/dev/null; then
-        CONTENT_ROOT="$IMG_MNT"
-    fi
+if mount_image "$IMG" "$IMG_MNT" image; then
+    CONTENT_ROOT="$IMG_MNT"
+fi
+
+SCRATCH_READY=0
+if mount_image "$SCRATCH" "$SCRATCH_MNT" scratch; then
+    SCRATCH_READY=1
 fi
 
 for part in system vendor product system_ext odm; do
@@ -57,12 +77,27 @@ for part in system vendor product system_ext odm; do
             dir="$mod/$part"
         fi
         [ -n "$dir" ] || continue
-        LOWER="$LOWER:$dir"
+        case "$dir" in
+            "$IMG_MNT"/*|"$SCRATCH_MNT"/*) lower="$dir" ;;
+            *)
+                if [ "$SCRATCH_READY" != "1" ]; then
+                    log "no ext4 scratch image; cannot stack $id/$part"
+                    continue
+                fi
+                lower="$SCRATCH_MNT/.loose/$id/$part"
+                mkdir -p "$lower" 2>/dev/null
+                if [ -d "$lower" ] && [ -z "$(ls -A "$lower" 2>/dev/null)" ]; then
+                    cp -a "$dir/." "$lower/" >> "$LOG" 2>&1 || log "copy loose $id/$part FAILED"
+                fi
+                ;;
+        esac
+        LOWER="$LOWER:$lower"
         n=$((n + 1))
     done
     [ "$n" -gt 0 ] || continue
-    mkdir -p "$RW/$part" "$RW/.$part" 2>/dev/null
-    if mount -t overlay -o "lowerdir=$LOWER,upperdir=$RW/$part,workdir=$RW/.$part" KSU "/$part" >> "$LOG" 2>&1; then
+    [ "$SCRATCH_READY" = "1" ] || continue
+    mkdir -p "$RW/upper_$part" "$RW/work_$part" 2>/dev/null
+    if mount -t overlay -o "lowerdir=$LOWER,upperdir=$RW/upper_$part,workdir=$RW/work_$part" KSU "/$part" >> "$LOG" 2>&1; then
         log "mounted $part ($n module dirs) lower=$LOWER"
     else
         log "overlay mount FAILED for $part rc=$? lower=$LOWER"
