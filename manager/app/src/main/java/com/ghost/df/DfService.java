@@ -420,6 +420,17 @@ public final class DfService extends Service {
                         } else {
                             DfLog.e(COMP, "KernelSU recovery failed, will retry");
                         }
+                    } else {
+                        // onRootReady() only runs on the offline->online edge.
+                        // When it ran while ksu_boot.sh was still in its 30s
+                        // survival check, applyModuleStagesOnce() deferred and
+                        // was never retried. Re-check the handoff verdict on
+                        // every pass while root stays online.
+                        try {
+                            applyModuleStagesOnce();
+                        } catch (Throwable t) {
+                            DfLog.w(COMP, "module stage retry failed: " + t);
+                        }
                     }
                 } catch (Throwable t) {
                     DfLog.e(COMP, "watchdog pass failed: " + t);

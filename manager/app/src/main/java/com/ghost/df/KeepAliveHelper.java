@@ -117,11 +117,35 @@ public final class KeepAliveHelper {
                 + " --bind userReject:l:" + reject
                 + " --bind lastConfigured:l:$(date +%s)000";
         String out = DfShell.exec(cmd, 20000);
+        applyAutoStartAppOp(context, allow);
         int state = queryAutoStart(context);
         boolean ok = allow ? state == AUTOSTART_ALLOWED : state == AUTOSTART_DENIED;
         DfLog.i(COMP, "autostart " + (allow ? "enable" : "disable") + " " + pkg
                 + " -> " + state + (ok ? " ok" : " failed")
                 + (out == null || out.trim().isEmpty() ? "" : " [" + out.trim() + "]"));
+        return ok;
+    }
+
+    /**
+     * MIUI's BroadcastQueueInjector gates BOOT_COMPLETED/USER_PRESENT launches
+     * on AppOps op 10008 (AUTO_START), NOT on the lbe userAccept bit that
+     * queryAutoStart() reads. Without this the app reports "autostart ok" yet
+     * HyperOS still logs "process is not permitted to auto start" on boot.
+     */
+    private static boolean applyAutoStartAppOp(Context context, boolean allow) {
+        if (context == null) {
+            return false;
+        }
+        String pkg = context.getPackageName();
+        String mode = allow ? "allow" : "ignore";
+        DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd appops set " + pkg
+                + " 10008 " + mode + " 2>&1", 15000);
+        String out = DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd appops get " + pkg
+                + " 10008 2>&1", 15000);
+        String s = out == null ? "" : out.toLowerCase();
+        boolean ok = s.contains("10008") && s.contains(mode);
+        DfLog.i(COMP, "autostart appop(10008) " + pkg + " -> "
+                + (out == null ? "exec failed" : out.trim()) + (ok ? " ok" : " failed"));
         return ok;
     }
 
@@ -147,6 +171,9 @@ public final class KeepAliveHelper {
         if (context == null || !isHyperOs(context)) {
             return;
         }
+        // Always re-assert the AppOp MIUI actually enforces (op 10008) on every
+        // root-ready, independent of the 10-minute lbe-switch throttle.
+        applyAutoStartAppOp(context, true);
         try {
             SharedPreferences sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
             long now = System.currentTimeMillis();

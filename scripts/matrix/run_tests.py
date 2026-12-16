@@ -178,7 +178,7 @@ def collect(label, case, baseline, expected=None):
     rec["raw"]["attempt"] = su("cat %s/.ksu_attempt 2>/dev/null" % FILES)
     rec["raw"]["loaded"] = su("cat %s/.ksu_loaded 2>/dev/null" % FILES)
     rec["raw"]["service_fg"] = sh("dumpsys activity services %s | grep -c isForeground=true" % PKG)
-    rec["raw"]["job_persisted"] = sh("dumpsys jobscheduler | grep -A 30 '%s/.DfJobService' | grep -c PERSISTED" % PKG)
+    rec["raw"]["job_persisted"] = sh("dumpsys jobscheduler | grep -A 30 'me.weishu.kernelsu/com.ghost.df.DfJobService' | grep -c PERSISTED")
     rec["raw"]["doze_whitelist"] = sh("dumpsys deviceidle whitelist | grep -c %s" % PKG)
     rec["raw"]["dfl_verdict"] = sh("logcat -d -s DFL | grep 'module stages:' | tail -n 5")
     rec["raw"]["dfl_fallback"] = sh("logcat -d -s DFL | grep -c 'no handoff verdict'")
@@ -234,8 +234,11 @@ def collect(label, case, baseline, expected=None):
     overlay_warn = su("dmesg | grep -c 'upperdir is in-use'")
     want("no_overlay_double_mount", overlay_warn.strip() == "0", overlay_warn)
     want("stages_done_rc0", any("stages done rc=0" in l for l in rec["ksuboot"]["stages_done"]), rec["ksuboot"]["stages_done"])
-    want("survival_ok", rec["ksuboot"]["survival_ok"] and rec["ksuboot"]["bootstrap_cleanup"],
-         "survival=%s cleanup=%s" % (rec["ksuboot"]["survival_ok"], rec["ksuboot"]["bootstrap_cleanup"]))
+    # The post-rmmod "bootstrap cleanup done" log line is intentionally
+    # unwritable (rmmod closes the SELinux write window), so survival is only
+    # the survival-check line; bootstrap_gone is verified separately.
+    want("survival_ok", rec["ksuboot"]["survival_ok"],
+         "survival=%s" % rec["ksuboot"]["survival_ok"])
 
     if expected:
         if "mount" in exp:
@@ -281,6 +284,16 @@ def reboot_cycle(label, case, pre=None, expected=None, baseline=None):
     log("%s: verdict=%s (%ss) %s" % (label, ok_verdict, dt_verdict, vtxt.replace("\n", "; ")))
     ok_gone, dt_gone = wait_bootstrap_gone()
     log("%s: bootstrap_gone=%s (%ss)" % (label, ok_gone, dt_gone))
+    exp = expected or {}
+    want_verdict = "handoff verdict rc=0 mount=%s" % exp.get("mount", "none")
+    app_verdict = ""
+    t0 = time.time()
+    while time.time() - t0 < 130:
+        app_verdict = sh("logcat -d -s DFL | grep 'module stages: handoff verdict' | tail -n 1")
+        if want_verdict in app_verdict:
+            break
+        time.sleep(4)
+    log("%s: app_verdict=%s (%ss) %s" % (label, want_verdict in app_verdict, round(time.time() - t0, 1), app_verdict[-120:]))
     time.sleep(4)
     rec = collect(label, case, baseline, expected=expected)
     rec["timings"] = {"boot": dt_boot, "root": dt_root, "verdict": dt_verdict, "bootstrap_gone": dt_gone}
@@ -376,6 +389,11 @@ def do_complex(recorder):
     ok_verdict, vtxt, dt_verdict = wait_verdict(boot_id)
     ok_gone, dt_gone = wait_bootstrap_gone()
     log("%s: root=%s (%ss) verdict=%s bootstrap_gone=%s" % (label, ok_root, dt_root, ok_verdict, ok_gone))
+    t0 = time.time()
+    while time.time() - t0 < 130:
+        if "handoff verdict rc=0 mount=none" in sh("logcat -d -s DFL | grep 'module stages: handoff verdict' | tail -n 1"):
+            break
+        time.sleep(4)
     rec = collect(label, "zero", baseline, expected=base)
     rec["timings"] = {"root": dt_root, "verdict": dt_verdict, "bootstrap_gone": dt_gone}
     rec["ok"] = rec["ok"] and ok_root and ok_verdict and ok_gone
