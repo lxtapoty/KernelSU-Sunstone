@@ -630,62 +630,279 @@ public final class DfService extends Service {
         // on bridge failure - sequencing only caused restart churn.
     }
 
+    /** Boot-scoped stage verdict, written atomically by ksu_boot.sh. */
+    private static final String STAGES_FILE = ".ksu_stages";
+    /** Marks a successful in-process late-load for one boot. */
+    private static final String LATELOAD_FLAG = ".lateload_";
+    /** Marks a failed in-process late-load for one boot: "<attempts> <uptime>". */
+    private static final String LATELOAD_FAIL = ".lateload_fail_";
+    private static final long LATELOAD_COOLDOWN_MS = 180_000L;
+    private static final long LATELOAD_BUSY_MS = 240_000L;
+    private static final int LATELOAD_MAX_FALLBACKS = 2;
+
+    private final Object stagesPassLock = new Object();
+    private volatile long stagesPassBusyUntil;
+
     /**
-     * Apply the KernelSU module stages (late-load: metamodule image + OverlayFS
-     * mounts, post-mount, service, boot-completed) once per boot from this
-     * process, which runs in the ksu domain.
+     * Apply the KernelSU module stages exactly once per boot.
      *
-     * <p>The init-domain handoff cannot loop-mount the metamodule image:
-     * SELinux denies init the loop_device ioctl and the KernelSU driver
-     * refuses to grant init a root shell, while the same official ksud
-     * command works from a ksu-domain shell. Guarded by a per-boot flag file
-     * because late-load restarts the manager - the restarted instance must
-     * not trigger it again.
+     * <p><b>Single entry point.</b> {@code ksu_boot.sh} already runs
+     * {@code ksud late-load} right after insmod; this method exists only as a
+     * fallback for the case where the module was already up when this build
+     * was installed (so no handoff ran in this boot). Running both in the same
+     * boot is not survivable: {@code ksud late-load} has no interlock with
+     * itself, so two runs loop-mount the same {@code modules.img} with two
+     * loop devices, stack a second overlay on {@code /system} inside init's
+     * mount namespace, execute every module stage script twice and
+     * non-atomically replace {@code /data/adb/ksud}.
+     *
+     * <p><b>Works without modules.</b> No metamodule / no {@code modules.img}
+     * simply means "nothing to mount". That is a valid, final outcome and is
+     * recorded by the handoff as {@code mount=none, rc=0}; it must never be
+     * mistaken for "not applied yet", which is how the old
+     * {@code grep meta-overlayfs/mnt /proc/1/mounts} probe retried forever.
      */
     private void applyModuleStagesOnce() {
-        String bootId = DfShell.exec("cat /proc/sys/kernel/random/boot_id 2>/dev/null", 4000);
-        bootId = bootId == null ? "" : bootId.trim().replaceAll("[^0-9a-zA-Z-]", "");
+        String bootId = readBootId();
         if (bootId.isEmpty()) {
+            // su is not usable from this process yet (pre-crown / blind).
             return;
         }
-        File flag = new File(getFilesDir(), ".lateload_" + bootId);
-        if (flag.exists()) {
+        synchronized (stagesPassLock) {
+            long now = SystemClock.elapsedRealtime();
+            if (now < stagesPassBusyUntil) {
+                DfLog.i(COMP, "module stages: previous pass still running, skipping");
+                return;
+            }
+            stagesPassBusyUntil = now + LATELOAD_BUSY_MS;
+        }
+        try {
+            runModuleStagesPass(bootId);
+        } finally {
+            synchronized (stagesPassLock) {
+                stagesPassBusyUntil = 0L;
+            }
+        }
+    }
+
+    private void runModuleStagesPass(String bootId) {
+        // 1) The init-domain handoff owns the pipeline while it is running.
+        //    Defer instead of racing it; the next watchdog pass re-checks.
+        if (ExploitRunner.isBootHandoffActive(this)) {
+            DfLog.i(COMP, "module stages: ksu_boot.sh handoff active, deferring");
             return;
         }
-        // Stale flags from previous boots are useless now; keep the dir tidy.
-        File[] old = getFilesDir().listFiles((dir, name) -> name.startsWith(".lateload_"));
-        if (old != null) {
-            for (File f : old) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+
+        // 2) A handoff verdict for this boot always wins, whatever it says.
+        File done = new File(getFilesDir(), LATELOAD_FLAG + bootId);
+        String verdict = readStagesVerdict(bootId);
+        if (verdict != null) {
+            if (!verdict.startsWith("rc=0")) {
+                // The handoff finished and failed. Do not run a second
+                // late-load on top of a half-applied one; the next boot
+                // starts from a clean state.
+                DfLog.w(COMP, "module stages: handoff verdict " + verdict
+                        + "; not repeating late-load this boot");
+                return;
             }
-        }
-        String mounted = DfShell.exec(
-                "grep -q 'meta-overlayfs/mnt' /proc/1/mounts && echo __df_mounted", 8000);
-        if (mounted != null && mounted.contains("__df_mounted")) {
-            try {
-                //noinspection ResultOfMethodCallIgnored
-                flag.createNewFile();
-            } catch (Throwable ignored) {
+            if (done.exists()) {
+                // Already accounted for (and fixups are idempotent but not
+                // free): nothing to do on later watchdog passes.
+                return;
             }
-            DfLog.i(COMP, "module stages already applied this boot");
+            DfLog.i(COMP, "module stages: handoff verdict " + verdict
+                    + " (this boot, no second late-load)");
+            markLateloadDone(bootId);
             applyLateLoadFixups();
             return;
         }
-        try {
-            //noinspection ResultOfMethodCallIgnored
-            flag.createNewFile();
-        } catch (Throwable ignored) {
+
+        // 3) No verdict: the module was already up when this build landed, so
+        //    no handoff ran this boot. Fall back to one late-load, bounded and
+        //    spaced out so a failure cannot turn into a restart loop (the
+        //    late-load itself force-stops this app at the end).
+        if (done.exists()) {
+            return;
         }
-        DfLog.i(COMP, "applying module stages via ksud late-load (ksu domain)");
+        int attempts = readLateloadFailures(bootId);
+        if (attempts >= LATELOAD_MAX_FALLBACKS) {
+            DfLog.w(COMP, "module stages: " + attempts + " fallback attempts this boot failed;"
+                    + " leaving module stages to the next boot");
+            return;
+        }
+        if (attempts > 0 && lateloadCoolingDown(bootId)) {
+            DfLog.i(COMP, "module stages: fallback cooling down after attempt " + attempts);
+            return;
+        }
+        if (!DfShell.isKsuOnline()) {
+            return;
+        }
+        // Positive-only probe: if module roots are already stacked, an earlier
+        // build's handoff did the work (it predates the verdict file). The
+        // *absence* of the overlay proves nothing - with no modules at all
+        // there is nothing to mount - so it is only ever used to skip, never
+        // as a reason to retry.
+        String applied = DfShell.exec(
+                "grep -c -e meta-overlayfs -e /data/adb/modules /proc/1/mounts 2>/dev/null", 8000);
+        applied = applied == null ? "" : applied.trim();
+        if (!applied.isEmpty() && !"0".equals(applied) && applied.matches("\\d+")) {
+            DfLog.i(COMP, "module stages: overlay already applied by an earlier build;"
+                    + " treating this boot as done");
+            markLateloadDone(bootId);
+            applyLateLoadFixups();
+            return;
+        }
+        DfLog.i(COMP, "module stages: no handoff verdict, running ksud late-load"
+                + " (ksu domain, attempt " + (attempts + 1) + ")");
         String out = DfShell.exec("/data/adb/ksud late-load --package-name " + getPackageName()
-                + " 2>&1; echo __df_lateload_rc=$?", 60000);
+                + " </dev/null 2>&1; echo __df_lateload_rc=$?", 120_000);
         out = out == null ? "" : out.trim();
+        boolean completed = out.contains("__df_lateload_rc=");
+        boolean ok = out.contains("__df_lateload_rc=0");
         if (out.length() > 400) {
             out = out.substring(out.length() - 400);
         }
         DfLog.i(COMP, "late-load result: " + out);
+        if (!completed) {
+            // Timed out: DfShell only kills the wrapper, the uid-0 ksud may
+            // still be mounting. Do not touch sepolicy now, and do not call it
+            // a success - the next pass retries after the cooldown.
+            recordLateloadFailure(bootId, attempts + 1);
+            return;
+        }
+        if (!ok) {
+            recordLateloadFailure(bootId, attempts + 1);
+            return;
+        }
+        markLateloadDone(bootId);
         applyLateLoadFixups();
+    }
+
+    private String readBootId() {
+        String bootId = DfShell.exec("cat /proc/sys/kernel/random/boot_id 2>/dev/null", 4000);
+        bootId = bootId == null ? "" : bootId.trim().replaceAll("[^0-9a-zA-Z-]", "");
+        return bootId;
+    }
+
+    /** Returns "rc=<n> mount=<overlay|none>" when the verdict belongs to bootId. */
+    private String readStagesVerdict(String bootId) {
+        File f = new File(getFilesDir(), STAGES_FILE);
+        if (!f.isFile()) {
+            return null;
+        }
+        String txt = DfLog.readText(f, 4096);
+        if (txt == null) {
+            return null;
+        }
+        String id = null;
+        String rc = null;
+        String mount = null;
+        for (String line : txt.split("\n")) {
+            int eq = line.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String k = line.substring(0, eq).trim();
+            String v = line.substring(eq + 1).trim();
+            if ("boot_id".equals(k)) {
+                id = v;
+            } else if ("rc".equals(k)) {
+                rc = v;
+            } else if ("mount".equals(k)) {
+                mount = v;
+            }
+        }
+        if (id == null || !id.equals(bootId) || rc == null || rc.isEmpty()) {
+            return null;
+        }
+        return "rc=" + rc + " mount=" + (mount == null || mount.isEmpty() ? "?" : mount);
+    }
+
+    private void markLateloadDone(String bootId) {
+        // Stale per-boot markers are useless; keep the directory tidy.
+        File[] old = getFilesDir().listFiles((dir, name) ->
+                name.startsWith(LATELOAD_FLAG) || name.startsWith(LATELOAD_FAIL));
+        if (old != null) {
+            for (File f : old) {
+                if (!f.getName().endsWith(bootId)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        }
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            new File(getFilesDir(), LATELOAD_FLAG + bootId).createNewFile();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private int readLateloadFailures(String bootId) {
+        String txt = DfLog.readText(new File(getFilesDir(), LATELOAD_FAIL + bootId), 128);
+        if (txt == null) {
+            return 0;
+        }
+        String[] parts = txt.trim().split("\\s+");
+        try {
+            return parts.length > 0 ? Integer.parseInt(parts[0].trim()) : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** True while the last failed fallback is still inside its cooldown. */
+    private boolean lateloadCoolingDown(String bootId) {
+        String txt = DfLog.readText(new File(getFilesDir(), LATELOAD_FAIL + bootId), 128);
+        if (txt == null) {
+            return false;
+        }
+        String[] parts = txt.trim().split("\\s+");
+        if (parts.length < 2) {
+            return false;
+        }
+        long failUptime;
+        try {
+            failUptime = Long.parseLong(parts[1].trim());
+        } catch (Throwable t) {
+            return false;
+        }
+        long now = readUptimeSeconds();
+        if (failUptime <= 0 || now <= 0) {
+            return false;
+        }
+        return now - failUptime < LATELOAD_COOLDOWN_MS / 1000L;
+    }
+
+    private void recordLateloadFailure(String bootId, int attempts) {
+        long uptime = readUptimeSeconds();
+        String text = attempts + " " + uptime + "\n";
+        try {
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(
+                    new File(getFilesDir(), LATELOAD_FAIL + bootId), false);
+            fos.write(text.getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable t) {
+            DfLog.w(COMP, "could not record late-load failure: " + t);
+        }
+        DfLog.w(COMP, "module stages: fallback attempt " + attempts + " failed for boot " + bootId);
+    }
+
+    private long readUptimeSeconds() {
+        String raw = DfLog.readText(new File("/proc/uptime"), 64);
+        if (raw == null) {
+            return 0L;
+        }
+        int sp = raw.indexOf(' ');
+        String sec = sp > 0 ? raw.substring(0, sp) : raw.trim();
+        int dot = sec.indexOf('.');
+        if (dot > 0) {
+            sec = sec.substring(0, dot);
+        }
+        try {
+            return Long.parseLong(sec.trim());
+        } catch (Throwable t) {
+            return 0L;
+        }
     }
 
     /**
@@ -705,10 +922,19 @@ public final class DfService extends Service {
      * </ul>
      */
     private void applyLateLoadFixups() {
+        // Never inject sepolicy while the handoff's own late-load is still
+        // loading rules (load_sepolicy_rule + apply_sepolies): two writers to
+        // the same policy blob is exactly the state we are trying to avoid.
+        if (ExploitRunner.isBootHandoffActive(this)) {
+            DfLog.i(COMP, "late-load fixups: handoff active, deferring");
+            return;
+        }
         // Three separate exec() calls on purpose: chaining them with ';' in
         // one script silently dropped everything after the first command
         // when run from the app (only the sepolicy patch took effect).
         // </dev/null keeps ksud from consuming the script feed either way.
+        // All three are optional: with no modules (or an older ksud missing a
+        // feature) each one simply reports an error and we carry on.
         String[] cmds = {
                 "/data/adb/ksud sepolicy patch 'allow init zygote unix_stream_socket accept' </dev/null 2>&1",
                 "/data/adb/ksud feature set sulog 0 </dev/null 2>&1",

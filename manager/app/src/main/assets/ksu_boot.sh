@@ -20,6 +20,7 @@ APP_PKG=$(basename "$(dirname "$APP_FILES")" 2>/dev/null)
 LOG="$APP_FILES/.ksuboot.log"
 ATTEMPT_FILE="$APP_FILES/.ksu_attempt"
 LOADED_FILE="$APP_FILES/.ksu_loaded"
+STAGES_FILE="$APP_FILES/.ksu_stages"
 NOW_FLAG="$APP_FILES/.ksu_now"
 LOCK_DIR="$APP_FILES/.ksu_boot.lock"
 DISABLE_FLAG="/data/local/tmp/.disable_ksu"
@@ -160,6 +161,42 @@ write_loaded() {
     [ -n "$APPU" ] && chown "$APPU:$APPU" "$LOADED_FILE" 2>/dev/null
     chmod 644 "$LOADED_FILE" 2>/dev/null
     sync
+}
+
+# Records the late-load verdict for this boot.
+#
+# `ksud late-load` has no interlock with itself: two runs in one boot
+# loop-mount the same modules.img with two loop devices, stack a second
+# overlay on /system in init's mount namespace, run every module stage script
+# twice and non-atomically replace /data/adb/ksud. This file is the manager's
+# only licence to skip its own late-load, so it is written atomically and
+# always carries the boot_id it belongs to.
+#
+# mount=none is a *success*: with no metamodule (or no modules.img) there is
+# simply nothing to mount, and the manager must not keep retrying.
+write_stages() {   # $1 = rc, $2 = overlay state
+    _mods=$(ls -1 /data/adb/modules 2>/dev/null | wc -l | tr -cd '0-9')
+    [ -n "$_mods" ] || _mods=0
+    _up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null | tr -cd '0-9')
+    _tmp="$APP_FILES/.ksu_stages.sh.tmp.$$"
+    printf 'boot_id=%s\nrc=%s\nmount=%s\nmodules=%s\nuptime=%s\n' \
+        "$BOOT_ID" "$1" "$2" "$_mods" "$_up" > "$_tmp" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$_tmp" 2>/dev/null
+    chmod 644 "$_tmp" 2>/dev/null
+    mv -f "$_tmp" "$STAGES_FILE" 2>/dev/null
+    [ -n "$APPU" ] && chown "$APPU:$APPU" "$STAGES_FILE" 2>/dev/null
+    chmod 644 "$STAGES_FILE" 2>/dev/null
+    sync
+}
+
+# overlay = meta-overlayfs really stacked the module roots; none = nothing to
+# mount (no metamodule / no modules.img / modules disabled).
+overlay_state() {
+    if grep -q -e 'meta-overlayfs' -e '/data/adb/modules' /proc/1/mounts 2>/dev/null; then
+        echo overlay
+    else
+        echo none
+    fi
 }
 
 read_attempt() {
@@ -432,7 +469,6 @@ log_msg "stages begin uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 # domain it yields uid 0 in u:r:ksu:s0, and the same official commands there
 # mount the image and apply overlays into init's mount namespace). Pipe the
 # stage command through it, with a direct fallback if the shell exits bad.
-log_msg "stages begin uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 run_stage() {
     desc="$1"; shift
     if [ -x "$KSUD" ]; then
@@ -456,8 +492,15 @@ run_stage "$KSUD post-fs-data" "$KSUD" post-fs-data || log_msg "warn: ksud post-
 # itself). post-fs-data.sh compat is kept by the explicit post-fs-data call
 # above; service/boot-completed stages run inside late-load, so the old
 # manual calls are gone. See the domain note above for the su wrapper.
-run_stage "$KSUD late-load --package-name $APP_PKG" "$KSUD" late-load --package-name "$APP_PKG" || log_msg "warn: ksud late-load rc=$?"
-log_msg "stages done uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+#
+# This is the ONLY late-load of the boot. The result is published in
+# .ksu_stages so the manager can tell "already done (with or without
+# modules)" from "never ran" without guessing from /proc/1/mounts.
+STAGES_RC=0
+run_stage "$KSUD late-load --package-name $APP_PKG" "$KSUD" late-load --package-name "$APP_PKG" || STAGES_RC=$?
+STAGES_MOUNT=$(overlay_state)
+log_msg "stages done rc=$STAGES_RC overlay=$STAGES_MOUNT uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+write_stages "$STAGES_RC" "$STAGES_MOUNT"
 
 # --- Keep-alive hardening (best effort, never fails the boot) ---
 # Doze whitelist + background appops keep HyperOS from freezing the watchdog,
