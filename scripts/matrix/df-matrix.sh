@@ -32,7 +32,12 @@ clean_one() {
 }
 
 reset_all() {
-    umount -l "$MODS/.rw" 2>/dev/null || true
+    # Fixture ext4 images are loop-mounted under dfmeta/{mnt,scratch}; detach
+    # them before rm -rf or the busy directory (and its loop devices) survives
+    # into the next matrix case.
+    for _p in "$MODS/dfmeta/mnt" "$MODS/dfmeta/scratch" "$MODS/.rw"; do
+        umount -l "$_p" 2>/dev/null || true
+    done
     rm -rf "$MODS/.rw"
     for _p in system vendor product system_ext odm; do
         umount -l "/data/local/tmp/dfmnt/$_p" 2>/dev/null || true
