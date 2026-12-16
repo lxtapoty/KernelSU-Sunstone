@@ -101,9 +101,15 @@ apply)
     metaimg)
         reset_all; install_meta
         cp "$MSRC/modules.img" "$MODS/dfmeta/modules.img"
-        # module metadata exists, content comes from the image (dfprobe/...)
+        # Module metadata and stage scripts stay in /data/adb/modules/dfprobe
+        # (KernelSU runs scripts from there); only the system/ content lives
+        # inside modules.img. Without the scripts no post-mount/service hooks
+        # ran for this case at all.
         mkdir -p "$MODS/dfprobe"
         cp "$MSRC/dfprobe/module.prop" "$MODS/dfprobe/module.prop"
+        cp "$MSRC/dfprobe/post-fs-data.sh" "$MSRC/dfprobe/post-mount.sh" \
+           "$MSRC/dfprobe/service.sh" "$MSRC/dfprobe/boot-completed.sh" "$MODS/dfprobe/"
+        chmod 755 "$MODS/dfprobe/"*.sh 2>/dev/null
         chmod -R a+rX "$MODS/dfmeta" "$MODS/dfprobe" 2>/dev/null
         ;;
     metadis) reset_all; install_meta; install_probe; touch "$MODS/dfprobe/disable" ;;
