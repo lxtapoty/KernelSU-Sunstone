@@ -129,10 +129,35 @@ acquire_lock() {
             exit 0
         fi
         log_msg "clearing stale lock dir"
-        rm -rf "$LOCK_DIR" 2>/dev/null
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            LOCK_OWNED=1
-        else
+        # Serialize stale takeover: with two boot instances starting at once,
+        # both used to see the stale dir, both rm -rf / mkdir LOCK_DIR, and
+        # both kept running late-load (observed: every stage log line doubled
+        # after an interrupted-handoff boot). LOCK_DIR.reset is an atomic
+        # mutex; the loser waits for the winner's LOCK_DIR/pid.
+        _acquired=0
+        for _t in 1 2 3 4 5 6 7 8 9 10; do
+            if mkdir "$LOCK_DIR.reset" 2>/dev/null; then
+                if is_old_lock_alive; then
+                    rmdir "$LOCK_DIR.reset" 2>/dev/null
+                    log_msg "another ksu_boot.sh instance became active; exiting"
+                    exit 0
+                fi
+                rm -rf "$LOCK_DIR" 2>/dev/null
+                if mkdir "$LOCK_DIR" 2>/dev/null; then
+                    LOCK_OWNED=1
+                    _acquired=1
+                fi
+                rmdir "$LOCK_DIR.reset" 2>/dev/null
+                break
+            fi
+            sleep 1
+            if mkdir "$LOCK_DIR" 2>/dev/null; then
+                LOCK_OWNED=1
+                _acquired=1
+                break
+            fi
+        done
+        if [ "$_acquired" -ne 1 ]; then
             log_msg "lock contention detected; exiting"
             exit 0
         fi

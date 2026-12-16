@@ -60,6 +60,31 @@ def adb_reboot():
     run([ADB, "-s", DEV, "reboot"], timeout=30)
 
 
+def manual_open_app(label=None):
+    """Stand-in for the user tapping the KernelSU icon after boot.
+
+    HyperOS dispatches BOOT_COMPLETED before AutoStartManagerService applies
+    AppOps 10008 (verified: mode is ignore at broadcast time, allow ~12s
+    later), so the boot receiver is rejected on this ROM. Per user direction,
+    each boot is followed by a manual open (same effect as tapping the icon).
+    Retry because right after boot_completed the activity can briefly fail to
+    resolve / the user may still need an unlock swipe.
+    """
+    sh("input keyevent 224; sleep 1; wm dismiss-keyguard; input swipe 540 2200 540 800 200", timeout=20)
+    out = ""
+    for i in range(15):
+        out = sh("am start -n me.weishu.kernelsu/me.weishu.kernelsu.ui.MainActivity", timeout=30)
+        if "Starting:" in out and "Error" not in out:
+            log("%s: manual open -> %s" % (label or "boot", out.replace("\n", " ")[:120]))
+            return True
+        if "Activity not started" in out and "Error" not in out:
+            log("%s: manual open -> already running" % (label or "boot"))
+            return True
+        time.sleep(2)
+    log("%s: manual open FAILED -> %s" % (label or "boot", out.replace("\n", " ")[:200]))
+    return False
+
+
 def log(msg):
     print("[%s] %s" % (now(), msg), flush=True)
 
@@ -186,7 +211,17 @@ def collect(label, case, baseline, expected=None):
     rec["raw"]["dfl_boot_events"] = sh("logcat -d -s DFL | grep 'boot: event=broadcast' | tail -n 8")
 
     kblog = tail_lines(FILES + "/.ksuboot.log", baseline.get("ksuboot", 0))
-    rec["raw"]["ksuboot_boot"] = kblog
+    raw_kblog = kblog
+    # Slice from the last "start pid=" so a failed previous boot (no su at
+    # baseline time -> baseline=0) cannot inflate the late-load count.
+    lines = kblog.splitlines()
+    idx = -1
+    for i, l in enumerate(lines):
+        if "[ksu_boot] start pid=" in l:
+            idx = i
+    if idx >= 0:
+        kblog = "\n".join(lines[idx:])
+    rec["raw"]["ksuboot_boot"] = raw_kblog
     rec["ksuboot"] = {
         "ksu_domain_post_fs": kblog.count("running in ksu domain: /data/adb/ksud post-fs-data"),
         "ksu_domain_late_load": kblog.count("running in ksu domain: /data/adb/ksud late-load"),
@@ -224,9 +259,7 @@ def collect(label, case, baseline, expected=None):
     want("app_trusts_handoff", ("handoff verdict rc=0 mount=%s" % exp.get("mount", verdict.get("mount", "?"))) in rec["raw"]["dfl_verdict"]
          and "no second late-load" in rec["raw"]["dfl_verdict"], rec["raw"]["dfl_verdict"].splitlines()[-1:] )
     want("no_app_fallback", rec["raw"]["dfl_fallback"].strip() == "0", rec["raw"]["dfl_fallback"])
-    boot_ev = [l for l in rec["raw"]["dfl_boot_events"].splitlines()
-               if "action=com.ghost.df.action.WAKE" not in l and l.strip()]
-    want("boot_trigger_logged", len(boot_ev) > 0, " | ".join(boot_ev)[-180:])
+
     want("ksu_domain_stages", rec["ksuboot"]["ksu_domain_post_fs"] == 0
          and rec["ksuboot"]["ksu_domain_late_load"] == 1
          and rec["ksuboot"]["old_ksu_shell"] == 0
@@ -280,6 +313,7 @@ def reboot_cycle(label, case, pre=None, expected=None, baseline=None):
     log("%s: boot_completed=%s (%ss) new id=%s" % (label, ok_boot, dt_boot, boot_id[:8]))
     if not ok_boot:
         return {"label": label, "case": case, "ok": False, "failed": ["boot_completed"], "time": now()}
+    manual_open_app(label)
     ok_root, dt_root, last_id = wait_root()
     log("%s: root=%s (%ss) %s" % (label, ok_root, dt_root, last_id[:60]))
     if not ok_root:
@@ -380,10 +414,13 @@ def do_complex(recorder):
     ok_boot, dt_boot, id1 = wait_boot_completed(old_boot)
     ok_boot2 = False
     if ok_boot:
+        manual_open_app(label + "-leg1")
         time.sleep(70)
         adb_reboot()
         ok_boot2, dt_boot2, boot_id = wait_boot_completed(id1)
         log("%s: second boot_completed=%s (%ss) new id=%s" % (label, ok_boot2, dt_boot2, boot_id[:8]))
+        if ok_boot2:
+            manual_open_app(label + "-leg2")
     if not ok_boot2:
         rec = {"label": label, "case": "zero", "ok": False, "failed": ["boot_completed"], "time": now()}
         recorder.save(rec)
