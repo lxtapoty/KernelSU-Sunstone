@@ -88,68 +88,6 @@ public final class KeepAliveHelper {
     }
 
     /**
-     * Flips the HyperOS auto-start switch for this app through the AuthManager
-     * provider (root required: the provider is protected by a MIUI signature
-     * permission). Returns true when the new state is verified on read-back.
-     */
-    public static boolean setAutoStart(Context context, boolean allow) {
-        if (context == null) {
-            return false;
-        }
-        String pkg = context.getPackageName();
-        long[] row = readAutoStartRow(context);
-        if (row == null) {
-            DfLog.w(COMP, "autostart row unavailable for " + pkg);
-            return false;
-        }
-        long accept = row[0];
-        long reject = row[1];
-        if (allow) {
-            accept |= MIUI_AUTOSTART_BIT;
-            reject &= ~MIUI_AUTOSTART_BIT;
-        } else {
-            accept &= ~MIUI_AUTOSTART_BIT;
-            reject |= MIUI_AUTOSTART_BIT;
-        }
-        String cmd = "content update --uri " + MIUI_PERM_URI
-                + " --where \"pkgName = '" + pkg + "' AND userId = 0\""
-                + " --bind userAccept:l:" + accept
-                + " --bind userReject:l:" + reject
-                + " --bind lastConfigured:l:$(date +%s)000";
-        String out = DfShell.exec(cmd, 20000);
-        applyAutoStartAppOp(context, allow);
-        int state = queryAutoStart(context);
-        boolean ok = allow ? state == AUTOSTART_ALLOWED : state == AUTOSTART_DENIED;
-        DfLog.i(COMP, "autostart " + (allow ? "enable" : "disable") + " " + pkg
-                + " -> " + state + (ok ? " ok" : " failed")
-                + (out == null || out.trim().isEmpty() ? "" : " [" + out.trim() + "]"));
-        return ok;
-    }
-
-    /**
-     * MIUI's BroadcastQueueInjector gates BOOT_COMPLETED/USER_PRESENT launches
-     * on AppOps op 10008 (AUTO_START), NOT on the lbe userAccept bit that
-     * queryAutoStart() reads. Without this the app reports "autostart ok" yet
-     * HyperOS still logs "process is not permitted to auto start" on boot.
-     */
-    private static boolean applyAutoStartAppOp(Context context, boolean allow) {
-        if (context == null) {
-            return false;
-        }
-        String pkg = context.getPackageName();
-        String mode = allow ? "allow" : "ignore";
-        DfShell.exec("/system/bin/cmd appops set " + pkg
-                + " 10008 " + mode + " 2>&1", 15000);
-        String out = DfShell.exec("/system/bin/cmd appops get " + pkg
-                + " 10008 2>&1", 15000);
-        String s = out == null ? "" : out.toLowerCase();
-        boolean ok = s.contains("10008") && s.contains(mode);
-        DfLog.i(COMP, "autostart appop(10008) " + pkg + " -> "
-                + (out == null ? "exec failed" : out.trim()) + (ok ? " ok" : " failed"));
-        return ok;
-    }
-
-    /**
      * Adds this app to the Doze whitelist through the root channel. HyperOS
      * otherwise freezes the watchdog once the screen is off.
      */
@@ -169,28 +107,18 @@ public final class KeepAliveHelper {
                 + " RUN_ANY_IN_BACKGROUND allow 2>&1", 15000);
     }
 
-    /** Re-asserts the auto-start switch (throttled) after the root channel is up. */
+    /**
+     * HyperOS auto-start is a user-controlled MIUI switch. Do not write it via
+     * root/AppOps: only detect that it is off and remind the user to enable it
+     * manually in the system Auto-start manager.
+     */
     public static void ensureAutoStart(Context context) {
         if (context == null || !isHyperOs(context)) {
             return;
         }
-        // Always re-assert the AppOp MIUI actually enforces (op 10008) on every
-        // root-ready, independent of the 10-minute lbe-switch throttle.
-        applyAutoStartAppOp(context, true);
-        try {
-            SharedPreferences sp = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
-            long now = System.currentTimeMillis();
-            if (now - sp.getLong(PREF_AUTOSTART_AT, 0L) < AUTOSTART_RETRY_MS) {
-                return;
-            }
-            sp.edit().putLong(PREF_AUTOSTART_AT, now).apply();
-        } catch (Throwable ignored) {
-        }
-        if (queryAutoStart(context) == AUTOSTART_ALLOWED) {
-            return;
-        }
-        if (!setAutoStart(context, true)) {
-            DfLog.w(COMP, "auto-start still disabled after write attempt");
+        if (queryAutoStart(context) != AUTOSTART_ALLOWED) {
+            DfLog.w(COMP, "auto-start switch is off; user must enable it manually"
+                    + " in Auto-start management");
         }
     }
 

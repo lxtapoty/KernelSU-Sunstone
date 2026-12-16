@@ -251,33 +251,17 @@ private fun rememberSunstoneCardState(): SunstoneCardState {
                 KeepAliveHelper.requestIgnoreBatteryOptimizations(context)
                 Toast.makeText(context, "请允许忽略电池优化（无限制）", Toast.LENGTH_LONG).show()
             }
-            status.autoStart == KeepAliveHelper.AUTOSTART_ALLOWED ->
-                // Already on: hand over to the system page for manual tweaks so
-                // the watchdog never fights the user over this switch.
-                KeepAliveHelper.openAutoStartSettings(context)
-            status.hyperOs -> {
-                // Enable HyperOS auto-start directly through the AuthManager
-                // provider (root), no UI hopping required.
-                scope.launch {
-                    val ok = withContext(Dispatchers.IO) {
-                        KeepAliveHelper.setAutoStart(context, true)
-                    }
-                    if (ok) {
-                        Toast.makeText(context, "已开启澎湃自启动", Toast.LENGTH_SHORT).show()
-                    } else {
-                        KeepAliveHelper.openAutoStartSettings(context)
-                        Toast.makeText(
-                            context,
-                            "未能直接写入自启动状态，已在安全中心打开开关页",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                    tick++
-                }
-            }
             else -> {
+                // Do not write MIUI's auto-start switch through root/AppOps.
+                // Open the system page and let the user flip it manually.
                 KeepAliveHelper.openAutoStartSettings(context)
-                Toast.makeText(context, "请在系统设置中开启自启动与后台无限制", Toast.LENGTH_LONG).show()
+                val msg = if (status.autoStart == KeepAliveHelper.AUTOSTART_ALLOWED) {
+                    "已打开自启动管理，可在此确认 KernelSU 的自启动开关"
+                } else {
+                    "请在“自启动管理”中打开 KernelSU 的自启动开关，开启后返回即可"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                tick++
             }
         }
     }
