@@ -177,7 +177,7 @@ write_loaded() {
 write_stages() {   # $1 = rc, $2 = overlay state
     _mods=$(ls -1 /data/adb/modules 2>/dev/null | wc -l | tr -cd '0-9')
     [ -n "$_mods" ] || _mods=0
-    _up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null | tr -cd '0-9')
+    _up=$(cut -d. -f1 /proc/uptime 2>/dev/null | tr -cd '0-9')
     _tmp="$APP_FILES/.ksu_stages.sh.tmp.$$"
     printf 'boot_id=%s\nrc=%s\nmount=%s\nmodules=%s\nuptime=%s\n' \
         "$BOOT_ID" "$1" "$2" "$_mods" "$_up" > "$_tmp" 2>/dev/null
