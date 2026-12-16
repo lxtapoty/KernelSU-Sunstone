@@ -138,9 +138,9 @@ public final class KeepAliveHelper {
         }
         String pkg = context.getPackageName();
         String mode = allow ? "allow" : "ignore";
-        DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd appops set " + pkg
+        DfShell.exec("/system/bin/cmd appops set " + pkg
                 + " 10008 " + mode + " 2>&1", 15000);
-        String out = DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd appops get " + pkg
+        String out = DfShell.exec("/system/bin/cmd appops get " + pkg
                 + " 10008 2>&1", 15000);
         String s = out == null ? "" : out.toLowerCase();
         boolean ok = s.contains("10008") && s.contains(mode);
@@ -158,11 +158,14 @@ public final class KeepAliveHelper {
             return;
         }
         String pkg = context.getPackageName();
-        String out = DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd deviceidle whitelist +"
+        // DfShell already runs in the ksu domain, where Binder/cmd works
+        // directly; runcon shell from ksu fails with "exec /system/bin/cmd:
+        // Permission denied" (seen in keepalive logs).
+        String out = DfShell.exec("/system/bin/cmd deviceidle whitelist +"
                 + pkg + " 2>&1", 15000);
         DfLog.i(COMP, "doze whitelist " + pkg + ": "
                 + (out == null ? "exec failed" : out.trim()));
-        DfShell.exec("runcon u:r:shell:s0 /system/bin/cmd appops set " + pkg
+        DfShell.exec("/system/bin/cmd appops set " + pkg
                 + " RUN_ANY_IN_BACKGROUND allow 2>&1", 15000);
     }
 

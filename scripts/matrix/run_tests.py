@@ -183,6 +183,7 @@ def collect(label, case, baseline, expected=None):
     rec["raw"]["dfl_verdict"] = sh("logcat -d -s DFL | grep 'module stages:' | tail -n 5")
     rec["raw"]["dfl_fallback"] = sh("logcat -d -s DFL | grep -c 'no handoff verdict'")
     rec["raw"]["dfl_deployed"] = sh("logcat -d -s DFL | grep -c 'deployed asset'")
+    rec["raw"]["dfl_boot_events"] = sh("logcat -d -s DFL | grep 'boot: event=broadcast' | tail -n 8")
 
     kblog = tail_lines(FILES + "/.ksuboot.log", baseline.get("ksuboot", 0))
     rec["raw"]["ksuboot_boot"] = kblog
@@ -223,6 +224,9 @@ def collect(label, case, baseline, expected=None):
     want("app_trusts_handoff", ("handoff verdict rc=0 mount=%s" % exp.get("mount", verdict.get("mount", "?"))) in rec["raw"]["dfl_verdict"]
          and "no second late-load" in rec["raw"]["dfl_verdict"], rec["raw"]["dfl_verdict"].splitlines()[-1:] )
     want("no_app_fallback", rec["raw"]["dfl_fallback"].strip() == "0", rec["raw"]["dfl_fallback"])
+    boot_ev = [l for l in rec["raw"]["dfl_boot_events"].splitlines()
+               if "action=com.ghost.df.action.WAKE" not in l and l.strip()]
+    want("boot_trigger_logged", len(boot_ev) > 0, " | ".join(boot_ev)[-180:])
     want("ksu_domain_stages", rec["ksuboot"]["ksu_domain_post_fs"] == 0
          and rec["ksuboot"]["ksu_domain_late_load"] == 1
          and rec["ksuboot"]["old_ksu_shell"] == 0
