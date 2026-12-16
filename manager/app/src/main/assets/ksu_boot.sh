@@ -553,8 +553,38 @@ run_stage() {
 # This is the ONLY late-load of the boot. The result is published in
 # .ksu_stages so the manager can tell "already done (with or without
 # modules)" from "never ran" without guessing from /proc/1/mounts.
+wait_ksud_late_load() {
+    # `ksud late-load` calls utils::daemonize() (double-fork) before doing any
+    # work, so the launched process returns rc=0 immediately while the
+    # grandchild is still loading kernelsu.ko / mounting the metamodule /
+    # running post-mount and service scripts. Polling its argv ("ksud
+    # late-load ...") makes the handoff wait for the real pipeline before
+    # judging the mount state: without this the verdict was written ~0.2s
+    # before the mount script finished, recording mount=none/stacked=0 on a
+    # boot that actually mounted the overlay (and closing the SELinux window
+    # early if the stage scripts took longer).
+    _w=0
+    _limit="$1"
+    while [ "$_w" -lt "$_limit" ]; do
+        _alive=0
+        for _d in /proc/[0-9]*; do
+            _c=$(tr '\0' ' ' 2>/dev/null < "$_d/cmdline")
+            case "$_c" in
+                /data/adb/ksud\ late-load*|ksud\ late-load*) _alive=1; break ;;
+            esac
+        done
+        [ "$_alive" -eq 0 ] && return 0
+        touch_lock_heartbeat
+        sleep 1
+        _w=$((_w + 1))
+    done
+    log_msg "warn: ksud late-load still running after ${_limit}s wait"
+    return 1
+}
+
 STAGES_RC=0
 run_stage "$KSUD late-load --package-name $APP_PKG" "$KSUD" late-load --package-name "$APP_PKG" || STAGES_RC=$?
+wait_ksud_late_load 60 || true
 STAGES_MOUNT=$(overlay_state)
 log_msg "stages done rc=$STAGES_RC overlay=$STAGES_MOUNT uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 write_stages "$STAGES_RC" "$STAGES_MOUNT"
