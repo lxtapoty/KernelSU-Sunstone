@@ -765,7 +765,8 @@ jobs:
           name: "KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12/Note 12R Pro (sunstone)"
           files: dist/*
           fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref_name, '-pre') }}
+          prerelease: ${{ contains(env.RELEASE_VERSION, '-pre') }}
+          make_latest: ${{ contains(env.RELEASE_VERSION, '-pre') && 'false' || 'legacy' }}
           body: |
             **KernelSU ${{ env.KSU_VERSION }} for Redmi Note 12/Note 12R Pro (sunstone)**
 

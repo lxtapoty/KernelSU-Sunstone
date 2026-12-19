@@ -77,14 +77,48 @@ public final class KeepAliveHelper {
 
     /** Returns AUTOSTART_ALLOWED / AUTOSTART_DENIED / AUTOSTART_UNKNOWN for this app. */
     public static int queryAutoStart(Context context) {
+        int lbe = AUTOSTART_UNKNOWN;
         long[] row = readAutoStartRow(context);
-        if (row == null) {
-            return AUTOSTART_UNKNOWN;
+        if (row != null) {
+            lbe = (row[0] & MIUI_AUTOSTART_BIT) != 0
+                    ? AUTOSTART_ALLOWED : AUTOSTART_DENIED;
         }
-        if ((row[0] & MIUI_AUTOSTART_BIT) != 0) {
+        int appOp = queryAutoStartAppOp(context);
+        if (lbe == AUTOSTART_ALLOWED || appOp == AUTOSTART_ALLOWED) {
             return AUTOSTART_ALLOWED;
         }
+        if (lbe == AUTOSTART_UNKNOWN && appOp == AUTOSTART_UNKNOWN) {
+            return AUTOSTART_UNKNOWN;
+        }
         return AUTOSTART_DENIED;
+    }
+
+    /**
+     * MIUI/HyperOS gates BOOT_COMPLETED/USER_PRESENT on AppOps 10008
+     * (AUTO_START). On some builds the system Auto-start page updates this
+     * AppOp without keeping the legacy LBE userAccept bit in sync, so read it
+     * as a second read-only signal. Never writes the AppOp.
+     */
+    private static int queryAutoStartAppOp(Context context) {
+        if (context == null) {
+            return AUTOSTART_UNKNOWN;
+        }
+        String pkg = context.getPackageName();
+        String out = DfShell.exec("/system/bin/cmd appops get " + pkg
+                + " 10008 2>&1", 15000);
+        if (out == null || out.isEmpty()) {
+            return AUTOSTART_UNKNOWN;
+        }
+        String s = out.toLowerCase(java.util.Locale.ROOT);
+        if (s.contains("10008")) {
+            if (s.contains("allow")) {
+                return AUTOSTART_ALLOWED;
+            }
+            if (s.contains("ignore") || s.contains("deny") || s.contains("errored")) {
+                return AUTOSTART_DENIED;
+            }
+        }
+        return AUTOSTART_UNKNOWN;
     }
 
     /**
